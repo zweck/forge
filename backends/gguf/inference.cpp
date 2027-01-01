@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <llama.h>
 
 namespace bv {
@@ -14,7 +15,9 @@ struct Runtime {
     Runtime() {
         llama_log_set(
             [](ggml_log_level level, const char *msg, void *) {
-                if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN)
+                static const bool verbose = std::getenv("FORGE_GGUF_VERBOSE") != nullptr;
+                if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN ||
+                    (verbose && level == GGML_LOG_LEVEL_INFO))
                     std::fputs(msg, stderr);
             },
             nullptr);
@@ -62,13 +65,13 @@ class Llama final : public GgufBackend {
         return inspect_gguf(path);
     }
 
-    int load(bool vocab_only, int limit, int gpu_layers, bool cpu_experts, int cache_mib) override {
+    int load(bool vocab_only, int limit, const GgufOptions &options) override {
         runtime = std::make_unique<Runtime>();
         auto mp = llama_model_default_params();
         mp.load_mode = LLAMA_LOAD_MODE_MMAP;
         mp.use_extra_bufts = false; // preserve mmap on CPU under tight RAM limits
         mp.vocab_only = vocab_only;
-        mp.n_gpu_layers = vocab_only ? 0 : gpu_layers;
+        mp.n_gpu_layers = vocab_only ? 0 : options.gpu_layers;
         if (mp.n_gpu_layers) {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 auto dev = ggml_backend_dev_get(i);
@@ -79,7 +82,7 @@ class Llama final : public GgufBackend {
         }
         devices.push_back(nullptr);
         mp.devices = devices.data();
-        if (cpu_experts) {
+        if (options.cpu_experts) {
             overrides[0] = llm_ffn_exps_cpu_override();
             mp.tensor_buft_overrides = overrides;
         }
@@ -94,12 +97,16 @@ class Llama final : public GgufBackend {
             context = limit;
             auto cp = llama_context_default_params();
             cp.n_ctx = limit;
-            cp.n_batch = cp.n_ubatch = std::min(limit, 128);
+            cp.n_batch = cp.n_ubatch = std::min(limit, options.prefill_batch);
+            cp.type_k = cp.type_v = options.kv_bits == 4   ? GGML_TYPE_Q4_0
+                                    : options.kv_bits == 8 ? GGML_TYPE_Q8_0
+                                                           : GGML_TYPE_F16;
             cp.n_threads = cp.n_threads_batch = std::max(1, std::min(8, cp.n_threads));
-            cp.offload_kqv = cp.op_offload = gpu_layers != 0;
-            cp.moe_cache_size = size_t(cache_mib) << 20;
+            cp.offload_kqv = cp.op_offload = options.gpu_layers != 0;
+            cp.moe_cache_size = size_t(options.cache_mib) << 20;
             ctx.reset(llama_init_from_model(model.get(), cp));
-            require(bool(ctx), "cannot allocate GGUF context. Reduce --context or --gpu-layers");
+            require(bool(ctx), "cannot allocate GGUF context. Check --kv-bits or reduce "
+                               "--prefill-batch, --context or --gpu-layers");
             batch.reset(llama_batch_ext_init(ctx.get()));
             require(bool(batch) && llama_get_memory(ctx.get()), "GGUF backend requires causal memory");
         }
@@ -186,7 +193,7 @@ class Llama final : public GgufBackend {
     }
 };
 } // namespace
-extern "C" GgufBackend *forge_gguf() {
+extern "C" GgufBackend *forge_gguf_v2() {
     return new Llama;
 }
 } // namespace bv

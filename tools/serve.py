@@ -32,7 +32,7 @@ def format_chat(messages):
 class Worker:
     def __init__(self, args):
         cmd = [BIN, "batch", args.model, "--context", str(args.context)]
-        for name in ("chunk", "gpu_layers", "expert_cache_mib"):
+        for name in ("chunk", "gpu_layers", "expert_cache_mib", "kv_bits", "prefill_batch"):
             value = getattr(args, name)
             if value is not None:
                 cmd += ["--" + name.replace("_", "-"), str(value)]
@@ -209,6 +209,8 @@ def main():
     parser.add_argument("--gpu-layers", type=int)
     parser.add_argument("--cpu-experts", action="store_true")
     parser.add_argument("--expert-cache-mib", type=int)
+    parser.add_argument("--kv-bits", type=int, choices=(4, 8, 16))
+    parser.add_argument("--prefill-batch", type=int)
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with HTTPServer(("127.0.0.1", args.port), Handler) as server:

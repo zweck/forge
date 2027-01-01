@@ -52,6 +52,54 @@ For a prebuilt native binary run `backends/gguf/build.sh` with `LLAMA_SRC` and `
 
 `--cuda` requests full layer offload. A positive `--gpu-layers N` requests partial placement. Some inputs, including Qwen4 per-layer embeddings, may stay in host memory. For MoE, `--cpu-experts` keeps experts on the host and `--expert-cache-mib N` requests llama.cpp's experimental cache. Model inspection checks metadata and shard boundaries. Generation also needs a supported decoder, quantization and vocabulary. Use text-only models.
 
+### Qwen4 long context on CUDA
+
+The optional [Q4 CUDA patch](../backends/gguf/q4-sparse.patch) targets the pinned llama.cpp source above. It lets a warp skip all 32 cache positions when their attention mask entries are all negative infinity. The fast path uses the existing Q4_0 vector kernel for a single query, 256-wide heads and at least 8,192 cache positions. It keeps the full attention window and the model's sparse selection. The second optimization combines pooled key lookup and scoring for the four-head, 128-wide Qwen4 indexer during single-token generation. It avoids writing and rereading a full FP32 array of pooled keys. The original path handles other layouts and requests for intermediate outputs. No trained weights change.
+
+Use a separate llama.cpp checkout at the revision above. Apply the patch before compiling the CUDA library. Replace the architecture number for other GPUs.
+
+```bash
+# From the Forge root, with LLAMA_SRC set as above
+patch_file="$PWD/backends/gguf/q4-sparse.patch"
+git -C "$LLAMA_SRC" apply --check "$patch_file"
+git -C "$LLAMA_SRC" apply "$patch_file"
+export LLAMA_BIN="$LLAMA_SRC/build-q4/bin"
+cmake -S "$LLAMA_SRC" -B "$LLAMA_SRC/build-q4" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF \
+    -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build "$LLAMA_SRC/build-q4" --target llama-common -j 4
+./build.sh --cuda --with-gguf
+```
+
+Rebuild the CLI and plugin together when upgrading. The plugin interface changed to pass cache and batch settings. Both options also work with the stock pinned dependency. Only the patched CUDA library skips masked groups.
+
+* `--kv-bits 16|8|4` selects FP16 (default), Q8_0 or Q4_0 for both keys and values. The Qwen4 index cache follows that selection. Quantized caches need Flash Attention support and can change generation.
+* `--prefill-batch N` sets the maximum number of prompt tokens processed together, capped at the context length. The default is 128. Larger batches trade extra workspace for faster prompt ingestion and can change floating-point results.
+* Set `FORGE_GGUF_VERBOSE=1` for llama.cpp allocation and placement logs on stderr.
+
+For the Qwen4 35B A3B UD-Q4_K_S checkpoint on an idle 24 GiB RTX 3090, start with the 128-token batch. Check free memory before increasing it. The scripts leave other services alone.
+
+```bash
+export MODEL=/path/to/Qwen4-35B-A3B-UD-Q4_K_S
+./forge serve "$MODEL" --cuda --context 262144 --kv-bits 4 --prefill-batch 128
+# After stopping the server, reproduce short and filled-window tests separately
+python3 tools/bench_gguf.py "$MODEL" --cuda --context 262144 --kv-bits 4 --prefill-batch 128
+python3 tools/bench_qwen4_long.py "$MODEL" --prefill-batch 128
+```
+
+The ledger test checks the complete token ID hashes before timing 8,192 and 262,016 input tokens. It requests 128 output tokens and checks the first three six-digit numbers against the expected sequence. The output includes time to first token, 127-step decode speed and a digest of each generated sequence. It measures retrieval on one synthetic document.
+
+To compare all 24 attention cases and 12 indexer cases against a stock CUDA build at the same commit, set `STOCK_BIN` to its library directory. Use the same GPU and compiler settings for both builds.
+
+```bash
+g++ -O3 -std=c++17 -isystem "$LLAMA_SRC/ggml/include" tests/sparse_q4.cpp \
+    -L"$LLAMA_BIN" -Wl,-rpath,"$LLAMA_BIN" -lggml-cuda -lggml-base -lggml -o build/test-sparse
+LD_LIBRARY_PATH="${STOCK_BIN:?}" build/test-sparse > build/stock.dat
+LD_LIBRARY_PATH="$LLAMA_BIN" build/test-sparse > build/patched.dat
+cmp build/stock.dat build/patched.dat
+```
+
 ## NemoChonk
 
 This backend expects the native four-shard Nano 95B A7B Preview checkpoint at revision `001e8a39`, including its original `params.json` and Tekken v15 `tekken.json`. The loader verifies the metadata. NumPy and tiktoken are required. CUDA builds also link cuBLASLt. Select the Python interpreter with `PY` if needed.

@@ -62,6 +62,9 @@ def check(path, cuda):
     invoke("inspect", second, error="first GGUF shard")
     invoke("generate", first, "--chat", "Hello", error="lacks a chat template")
     invoke("generate", first, "--prompt", "ABC", "--cpu-experts", "--cuda", error="requires MoE")
+    invoke("generate", first, "--ids", "[3]", "--kv-bits", "5", error="--kv-bits must be")
+    invoke("batch", path, "--prefill-batch", "0", error="invalid --prefill-batch")
+    invoke("tokenize", first, "--prompt", "ABC", "--kv-bits", "4", error="unknown option")
     requests = [dict(ids=[3, 4], max_tokens=4, logits=True), dict(ids=[3] * 256, max_tokens=2),
                 dict(ids=[32]), dict(ids=[]), dict(ids=[3] * 151, max_tokens=3), dict(ids=[1], max_tokens=2)]
     modes = []
@@ -73,6 +76,14 @@ def check(path, cuda):
         assert all("error" in row for row in rows[1:4])
         assert rows[-2]["tokens"] == [4, 5, 6] and rows[-1]["tokens"] == [2]
         assert rows[-1]["finish_reason"] == "stop"
+        assert rows[0]["kv_bits_requested"] == 16 and rows[0]["prefill_batch"] == 128
+        for bits in (4, 8):
+            # Multiple tiles, a partial last tile, and a fresh second sequence.
+            data = "".join(json.dumps(r) + "\n" for r in requests[-2:])
+            tuned = invoke("batch", path, "--context", "256", *flags, "--kv-bits", str(bits),
+                           "--prefill-batch", "64", data=data)
+            assert [r["tokens"] for r in tuned] == [[4, 5, 6], [2]]
+            assert all(r["kv_bits_requested"] == bits and r["prefill_batch"] == 64 for r in tuned)
         modes.append(rows[0]["device"])
     saved = second.read_bytes()
     second.unlink()

@@ -23,6 +23,7 @@ Qwen3 / GGUF:  --cuda (default CPU) --context N --max-tokens N --json --logits
 Native Qwen3:  --chunk 1..8 --no-cache
 GGUF:          --gpu-layers N (positive, implies CUDA)
                --expert-cache-mib N (with --cpu-experts)
+               --kv-bits 16|8|4 (default 16) --prefill-batch N (default 128)
 NemoChonk:     inspect, tokenize, generate or serve (Python), e.g. --cuda --mtp --dense-fp8
                --expert-cache-mib N --cpu-expert-layers N --kv-bits 16|8|4
                --expert-io N --host-cache-mib N --rank-prefill --host-embeddings --duplex
@@ -81,8 +82,8 @@ static std::unique_ptr<GgufBackend> load_plugin() {
     auto handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle)
         throw std::runtime_error(string("GGUF unavailable. Run backends/gguf/build.sh. ") + dlerror());
-    auto factory = reinterpret_cast<GgufBackend *(*)()>(dlsym(handle, "forge_gguf"));
-    require(factory, "incompatible GGUF plugin");
+    auto factory = reinterpret_cast<GgufBackend *(*)()>(dlsym(handle, "forge_gguf_v2"));
+    require(factory, "incompatible GGUF plugin. Rebuild Forge and the plugin together");
     return std::unique_ptr<GgufBackend>(factory());
 }
 
@@ -116,8 +117,10 @@ int cli(int argc, char **argv) {
         adapter(plan, argc, argv);
     require(plan.family != Family::NemoChonk, "batch is available for native Qwen3 and GGUF");
     require(plan.limit > 0, "model lacks a valid context length");
-    int gpu_layers = 0, cache_mib = 0;
-    bool cpu_experts = false;
+    GgufOptions options;
+    auto &gpu_layers = options.gpu_layers;
+    auto &cpu_experts = options.cpu_experts;
+    auto &cache_mib = options.cache_mib;
     bool batch = cmd == "batch", cuda = false, format_json = batch, cache = true;
     require(batch || cmd == "tokenize" || cmd == "generate", "invalid command, see --help");
     int context = std::min(plan.limit, 512), chunk = 8, limit = 32;
@@ -137,6 +140,12 @@ int cli(int argc, char **argv) {
             cuda = true;
         } else if (gguf && opt == "--expert-cache-mib")
             cache_mib = number(next(), opt);
+        else if (gguf && cmd != "tokenize" && opt == "--kv-bits") {
+            options.kv_bits = number(next(), opt);
+            require(options.kv_bits == 4 || options.kv_bits == 8 || options.kv_bits == 16,
+                    "--kv-bits must be 4, 8 or 16");
+        } else if (gguf && cmd != "tokenize" && opt == "--prefill-batch")
+            options.prefill_batch = number(next(), opt);
         else if (opt == "--no-cache")
             cache = false;
         else if (opt == "--json")
@@ -167,7 +176,7 @@ int cli(int argc, char **argv) {
     std::unique_ptr<Tokenizer> codec;
     std::unique_ptr<Session> session;
     if (gguf)
-        plan.vocab = gguf->load(cmd == "tokenize", context, gpu_layers, cpu_experts, cache_mib);
+        plan.vocab = gguf->load(cmd == "tokenize", context, options);
     else if (cmd != "tokenize")
         session = std::make_unique<Session>(root, plan, cuda, context, chunk, cpu_experts);
     auto piece = [&](uint32_t id) { return gguf ? gguf->piece(id) : codec->piece(id); };
@@ -252,6 +261,8 @@ int cli(int argc, char **argv) {
             j["gpu_layers_requested"] = gpu_layers;
             j["cpu_experts"] = cpu_experts;
             j["expert_cache_mib_requested"] = cache_mib;
+            j["kv_bits_requested"] = options.kv_bits;
+            j["prefill_batch"] = std::min(context, options.prefill_batch);
         } else {
             if (plan.experts) {
                 j["expert_device"] = cuda && !cpu_experts ? "cuda" : "cpu";

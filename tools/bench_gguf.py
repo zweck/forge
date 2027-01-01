@@ -13,6 +13,8 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("--context", type=int, default=512)
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--kv-bits", type=int, choices=(4, 8, 16), default=16)
+    parser.add_argument("--prefill-batch", type=int, default=128)
     args = parser.parse_args()
     prompts = json.loads((HERE / "coding-prompts.json").read_text())
     names = list(prompts)
@@ -20,7 +22,8 @@ def main():
     cases = [(i, key) for i, order in enumerate(rounds) for key in order]
     requests = "".join(json.dumps(dict(chat=prompts[key], max_tokens=128)) + "\n"
                        for _, key in cases)
-    cmd = [HERE.parent / "forge", "batch", args.model, "--context", str(args.context)]
+    cmd = [HERE.parent / "forge", "batch", args.model, "--context", str(args.context),
+           "--kv-bits", str(args.kv_bits), "--prefill-batch", str(args.prefill_batch)]
     if args.cuda:
         cmd.append("--cuda")
     output = subprocess.check_output(cmd, input=requests, text=True)
@@ -41,6 +44,7 @@ def main():
             samples.append(sample)
     timed = sum(r["output"] - 1 for r in samples)
     print(json.dumps(dict(samples=len(samples), context=args.context,
+                          kv_bits=args.kv_bits, prefill_batch=min(args.prefill_batch, args.context),
                           all_reached_cap=all(r["output"] == 128 for r in samples),
                           median_tps=median(r["tps"] for r in samples),
                           pooled_tps=1000*timed/sum(r["decode_ms"] for r in samples))))

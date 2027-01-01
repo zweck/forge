@@ -59,8 +59,28 @@ def check(model, cuda):
                       dict(model="unknown"), dict(stop=["abc"])]:
             assert request("/v1/chat/completions", dict(body, **extra), 400)["error"]
         assert request("/v1/chat/completions", body)["choices"] == text["choices"]
+        prewarm = "/v1/prewarm"
+        assert request(prewarm, {}, 400)["error"]
+        if meta.get("format") == "GGUF":
+            assert request(prewarm, dict(prompt="abc", messages=messages), 400)["error"]
+            assert request(prewarm, dict(messages=messages, stream=True), 400)["error"]
+            warm = request(prewarm, dict(model=name, messages=messages))
+            assert warm["prewarmed"] and 0 < warm["cached_tokens"] < text["usage"]["prompt_tokens"]
+            hits = request("/v1/chat/completions", dict(body, stream=True))
+            assert hits[-1]["blood"]["reused"] == warm["cached_tokens"]
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in hits) == output
+            assert hits[-1]["usage"] == text["usage"]
+            warm = request(prewarm, dict(prompt=completion["prompt"]))
+            hit = request("/v1/completions", completion)
+            assert hit["blood"]["reused"] == warm["cached_tokens"] > 0
+            assert hit["choices"] == plain["choices"]
+            assert request("/v1/completions", dict(completion, cache=False))["blood"]["reused"] == 0
+            assert request("/v1/completions", completion)["blood"]["reused"] == 0
+        else:
+            assert request(prewarm, dict(prompt="abc"), 400)["error"]
         return dict(device=plain["blood"]["device"], chat_sse_exact=True, completion_sse_exact=True,
-                    reused=events[-1]["blood"]["reused"], invalid_requests=5, recovery=True)
+                    reused=events[-1]["blood"]["reused"], prewarm=meta.get("format") == "GGUF",
+                    invalid_requests=8 if meta.get("format") == "GGUF" else 7, recovery=True)
     finally:
         proc.terminate()
         proc.wait(timeout=15)

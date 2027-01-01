@@ -72,7 +72,7 @@ cmake --build "$LLAMA_SRC/build-q4" --target llama-common -j 4
 ./build.sh --cuda --with-gguf
 ```
 
-Rebuild the CLI and plugin together when upgrading. The plugin interface changed to pass cache and batch settings. Both options also work with the stock pinned dependency. Only the patched CUDA library skips masked groups.
+Rebuild the CLI and plugin together when upgrading. The v3 plugin interface adds prewarming. Prewarming and both tuning options also work with the stock pinned dependency. Only the patched CUDA library skips masked groups.
 
 * `--kv-bits 16|8|4` selects FP16 (default), Q8_0 or Q4_0 for both keys and values. The Qwen4 index cache follows that selection. Quantized caches need Flash Attention support and can change generation.
 * `--prefill-batch N` sets the maximum number of prompt tokens processed together, capped at the context length. The default is 128. Larger batches trade extra workspace for faster prompt ingestion and can change floating-point results.
@@ -98,6 +98,48 @@ g++ -O3 -std=c++17 -isystem "$LLAMA_SRC/ggml/include" tests/sparse_q4.cpp \
 LD_LIBRARY_PATH="${STOCK_BIN:?}" build/test-sparse > build/stock.dat
 LD_LIBRARY_PATH="$LLAMA_BIN" build/test-sparse > build/patched.dat
 cmp build/stock.dat build/patched.dat
+```
+
+### Prewarm a GGUF document
+
+Use a persistent `batch` or `serve` process. The first request evaluates the shared prefix without generating a reply. It takes roughly the cost of reading the document once. The worker processes requests serially, so wait for the prewarm response before timing a follow-up.
+
+```bash
+./forge serve "$MODEL" --context 16384 --port 8088
+```
+
+In another terminal, send a UTF-8 document and two questions. This example uses the same chat template on all three requests.
+
+```python
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+def post(path, text, **options):
+    body = {"messages": [{"role": "user", "content": text}], **options}
+    req = Request("http://127.0.0.1:8088/v1/" + path, json.dumps(body, ensure_ascii=False).encode(),
+                  {"Content-Type": "application/json"})
+    with urlopen(req) as response:
+        return json.load(response)
+
+doc = Path("ledger.txt").read_text(encoding="utf-8")
+print(post("prewarm", doc))
+for name in ("Cedar", "Orchid"):
+    result = post("chat/completions", doc + f"\nWhat is the reference for {name}?", max_tokens=32)
+    print(result["choices"][0]["message"]["content"], result["blood"])
+```
+
+* For raw text, use `prompt` with `/v1/prewarm` and `/v1/completions`. The prewarm endpoint accepts exactly one of `messages` and `prompt`, plus an optional `model`. In [batch mode](../README.md#prewarm-a-gguf-document), set `"prewarm":true` with `chat`, `messages`, `prompt` or `ids`. Use batch for bodies over the server's 1 MiB limit.
+* For chat, Forge omits trailing template delimiters after the last input. It leaves at least one token for retokenization and fresh logits. Long prefixes end on a full `--prefill-batch` boundary. Shorter prefixes can change the grouping of floating-point operations and therefore the output. The entire prompt and reply must still fit the context.
+* The prewarm response reports `prompt_tokens` through the end of the document, `cached_tokens`, `reused`, `prefill_ms` and `checkpoint_bytes`. The byte count covers the separate recurrent snapshot in host RAM. The original attention and index caches stay in place. On Qwen4 the snapshot includes per-layer embedding convolution history.
+* Completions report `reused` and `ttft_ms` in batch JSON or in `blood` on the HTTP response or final streaming event. Usage counts the full prompt. Engine timings include cache preparation and exclude tokenization, model load and transport. An exact continuation can also reuse evaluated reply tokens. A different question with the same document restores the saved state and discards the old suffix.
+* Each worker keeps one prefix in memory. Resend the full input on each request. A mismatch inside the cached prefix or a completion with `"cache":false` clears it and starts fresh. `--no-cache` disables prewarming. Tokenization leaves the prefix alone. Prewarming requires full attention history and a template with identifiable input for chat. Keep the worker private to one user.
+
+To compare cold and prewarmed Qwen4 answers, run the [ledger benchmark](../tools/bench_prewarm.py). It checks the input hash, asks two questions, repeats the first and verifies every generated token against fresh runs. It also checks the reference numbers. The default uses CPU and 8,192 prompt tokens. The optional GPU command needs enough free VRAM for the model and context.
+
+```bash
+python3 tools/bench_prewarm.py "$MODEL"
+python3 tools/bench_prewarm.py "$MODEL" --tokens 262016 --cuda --prefill-batch 384
 ```
 
 ## NemoChonk

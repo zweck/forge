@@ -20,10 +20,12 @@ static void usage() {
 MODEL is a native model directory, GGUF file, first shard or unambiguous GGUF directory.
 Qwen3 / GGUF:  --cuda (default CPU) --context N --max-tokens N --json --logits
                --cuda --cpu-experts (MoE only)
-Native Qwen3:  --chunk 1..8 --no-cache
+               --no-cache (disable prefix reuse)
+Native Qwen3:  --chunk 1..8
 GGUF:          --gpu-layers N (positive, implies CUDA)
                --expert-cache-mib N (with --cpu-experts)
                --kv-bits 16|8|4 (default 16) --prefill-batch N (default 128)
+               batch: {"prewarm":true,"chat":"document..."} or serve: POST /v1/prewarm
 NemoChonk:     inspect, tokenize, generate or serve (Python), e.g. --cuda --mtp --dense-fp8
                --expert-cache-mib N --cpu-expert-layers N --kv-bits 16|8|4
                --expert-io N --host-cache-mib N --rank-prefill --host-embeddings --duplex
@@ -82,7 +84,7 @@ static std::unique_ptr<GgufBackend> load_plugin() {
     auto handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle)
         throw std::runtime_error(string("GGUF unavailable. Run backends/gguf/build.sh. ") + dlerror());
-    auto factory = reinterpret_cast<GgufBackend *(*)()>(dlsym(handle, "forge_gguf_v2"));
+    auto factory = reinterpret_cast<GgufBackend *(*)()>(dlsym(handle, "forge_gguf_v3"));
     require(factory, "incompatible GGUF plugin. Rebuild Forge and the plugin together");
     return std::unique_ptr<GgufBackend>(factory());
 }
@@ -196,11 +198,24 @@ int cli(int argc, char **argv) {
                             req.isMember("messages") ==
                         1 &&
                     (gguf || !req.isMember("messages")),
-                "supply exactly one of prompt, chat or ids");
+                gguf ? "supply exactly one of prompt, chat, messages or ids"
+                     : "supply exactly one of prompt, chat or ids");
+        require(req.get("prewarm", false).isBool(), "prewarm must be a boolean");
+        const bool prewarm = req.get("prewarm", false).asBool();
+        if (gguf)
+            require(req.get("cache", true).isBool(), "cache must be a boolean");
+        if (prewarm) {
+            require(gguf && batch, "prewarm requires a persistent GGUF worker");
+            require(cache && req.get("cache", true).asBool(), "prewarm requires caching");
+            for (const auto &key : req.getMemberNames())
+                require(key == "prewarm" || key == "prompt" || key == "chat" || key == "messages" ||
+                            key == "ids" || key == "cache",
+                        "unsupported prewarm field: " + key);
+        }
         Ids ids;
         bool text = !req.isMember("ids");
         if (text && gguf) {
-            ids = gguf->encode(req);
+            ids = gguf->encode(req, prewarm);
         } else if (text) {
             bool chat = req.isMember("chat");
             const auto &prompt = req[chat ? "chat" : "prompt"];
@@ -219,6 +234,14 @@ int cli(int argc, char **argv) {
                         "invalid token ID");
                 ids.push_back(t.asUInt());
             }
+        }
+        if (prewarm) {
+            auto j = gguf->prewarm(ids);
+            j["device"] = cuda ? "cuda" : "cpu";
+            j["backend"] = meta["backend"];
+            j["family"] = meta["family"];
+            emit(j);
+            return;
         }
         if (cmd == "tokenize" || req.get("tokenize", false).asBool()) {
             Json::Value obj;
@@ -244,9 +267,9 @@ int cli(int argc, char **argv) {
             } else if (text && !format_json && !stop)
                 std::cout << piece(id) << std::flush;
         };
-        auto result =
-            gguf ? gguf->generate(ids, cap, callback)
-                 : session->generate(ids, cap, cache && req.get("cache", true).asBool(), callback);
+        const bool reuse = cache && req.get("cache", true).asBool();
+        auto result = gguf ? gguf->generate(ids, cap, reuse, callback)
+                           : session->generate(ids, cap, reuse, callback);
         if (!format_json) {
             std::cout << std::endl;
             return;

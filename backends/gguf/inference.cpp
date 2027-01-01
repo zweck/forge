@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <llama.h>
+#include <utility>
 
 namespace bv {
 Json::Value inspect_gguf(const fs::path &file);
@@ -40,7 +41,44 @@ class Llama final : public GgufBackend {
     int context = 0;
     int size = 0;
 
-    void forward(const uint32_t *ids, int count, int pos) {
+    // One document per worker. Attention and indexer rows stay in sequence 0.
+    // Qwen4 also needs its recurrent state (including PLE convolution history)
+    // saved at the document boundary to branch after answering a question.
+    struct Prefix {
+        Ids history;
+        size_t boundary = 0;
+        std::vector<uint8_t> checkpoint;
+    } prefix;
+    static constexpr auto partial = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
+    Prefix resume(const Ids &ids, size_t limit) {
+        // Publish the prefix again only after a successful forward pass. A
+        // failed restore or decode must never leave a reusable partial state.
+        auto saved = std::exchange(prefix, {});
+        auto mem = llama_get_memory(ctx.get());
+        const auto n = saved.boundary;
+        if (n && n <= limit &&
+            std::equal(saved.history.begin(), saved.history.begin() + n, ids.begin()) &&
+            llama_memory_seq_pos_max(mem, 0) == int(saved.history.size()) - 1) {
+            // A conversation can append directly to all the evaluated tokens.
+            if (saved.history.size() <= limit &&
+                std::equal(saved.history.begin() + n, saved.history.end(), ids.begin() + n))
+                return saved;
+            // Restore the recurrent state BEFORE removing the suffix. Otherwise
+            // hybrid memory can refuse to rewind across multiple decode steps.
+            const auto &state = saved.checkpoint;
+            if ((state.empty() || llama_state_seq_set_data_ext(ctx.get(), state.data(), state.size(), 0,
+                                                               partial) == state.size()) &&
+                llama_memory_seq_rm(mem, 0, n, -1) && llama_memory_seq_pos_max(mem, 0) == int(n) - 1) {
+                saved.history.resize(n);
+                return saved;
+            }
+        }
+        llama_memory_clear(mem, true);
+        return {};
+    }
+
+    void forward(const uint32_t *ids, int count, int pos, bool output = true) {
         const int tile = llama_n_batch(ctx.get());
         while (count > 0) {
             llama_batch_ext_clear(batch.get());
@@ -50,7 +88,7 @@ class Llama final : public GgufBackend {
                 require(idx >= 0 && llama_batch_ext_set_pos(batch.get(), idx, &pos),
                         "GGUF batch rejected input");
             }
-            if (n == count)
+            if (output && n == count)
                 require(llama_batch_ext_set_output_logits(batch.get(), n - 1, true),
                         "cannot select GGUF logits");
             require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
@@ -113,7 +151,7 @@ class Llama final : public GgufBackend {
         return size;
     }
 
-    Ids encode(const Json::Value &req) override {
+    Ids encode(const Json::Value &req, bool prewarm) override {
         Ids ids;
         auto append = [&](const string &text, bool parse_special) {
             auto tokens = common_tokenize(vocab, text, false, parse_special);
@@ -153,6 +191,14 @@ class Llama final : public GgufBackend {
             }
         }
         auto rendered = common_chat_templates_apply(templates.get(), input);
+        // Keep the document open for a question in the same message. The
+        // closing delimiters and assistant prompt belong to the later request.
+        if (prewarm) {
+            auto &parts = rendered.prompt.parts;
+            while (!parts.empty() && !parts.back().is_input)
+                parts.pop_back();
+            require(!parts.empty(), "chat template has no identifiable input to prewarm");
+        }
         if (input.add_bos)
             ids.push_back(llama_vocab_bos(vocab));
         for (const auto &part : rendered.prompt.parts)
@@ -166,13 +212,53 @@ class Llama final : public GgufBackend {
         require(row, "missing GGUF output logits");
         return row;
     }
-    Result generate(const Ids &ids, int cap, const std::function<void(uint32_t, bool)> &emit) override {
+    Json::Value prewarm(const Ids &ids) override {
+        require(ids.size() >= 2 && ids.size() <= size_t(context),
+                "prewarm requires at least two tokens within the context");
+        require(llama_model_n_swa(model.get()) == 0, "prewarm requires full attention history");
+        // Leave the last token for fresh logits and possible retokenization at
+        // the join. Preserve cold prefill batch boundaries on long documents.
+        const size_t batch_size = llama_n_batch(ctx.get());
+        const size_t available = ids.size() - 1;
+        const size_t n = available < batch_size ? available : available / batch_size * batch_size;
+        const auto start = Clock::now();
+        auto saved = resume(ids, n);
+        const size_t reused = saved.history.size();
+        if (saved.boundary != n) {
+            forward(ids.data() + reused, n - reused, reused, false);
+            llama_synchronize(ctx.get());
+            require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == int(n) - 1,
+                    "GGUF prewarm ended at an unexpected position");
+            if (llama_model_is_hybrid(model.get()) || llama_model_is_recurrent(model.get())) {
+                auto &state = saved.checkpoint;
+                state.resize(llama_state_seq_get_size_ext(ctx.get(), 0, partial));
+                require(!state.empty() &&
+                            llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0,
+                                                         partial) == state.size(),
+                        "cannot save GGUF recurrent state");
+            }
+            saved.history.assign(ids.begin(), ids.begin() + n);
+            saved.boundary = n;
+        }
+        prefix = std::move(saved);
+        Json::Value j;
+        j["prewarmed"] = true;
+        j["prompt_tokens"] = int(ids.size());
+        j["cached_tokens"] = int(n);
+        j["reused"] = int(reused);
+        j["checkpoint_bytes"] = Json::UInt64(prefix.checkpoint.size());
+        j["prefill_ms"] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return j;
+    }
+    Result generate(const Ids &ids, int cap, bool reuse,
+                    const std::function<void(uint32_t, bool)> &emit) override {
         require(!ids.empty() && ids.size() + cap - 1 <= size_t(context),
                 "empty input or context exceeded");
         Result result;
-        llama_memory_clear(llama_get_memory(ctx.get()), true);
         auto start = Clock::now(), first = start;
-        forward(ids.data(), int(ids.size()), 0);
+        auto saved = resume(ids, reuse ? ids.size() - 1 : 0);
+        result.reused = saved.history.size();
+        forward(ids.data() + result.reused, ids.size() - result.reused, result.reused);
         for (int i = 0; i < cap; ++i) {
             auto row = logits();
             auto next = std::max_element(row, row + size);
@@ -189,11 +275,17 @@ class Llama final : public GgufBackend {
         }
         result.first_ms = std::chrono::duration<double, std::milli>(first - start).count();
         result.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - first).count();
+        if (saved.boundary) {
+            saved.history = ids;
+            // The last sampled token hasn't been forwarded.
+            saved.history.insert(saved.history.end(), result.tokens.begin(), result.tokens.end() - 1);
+            prefix = std::move(saved);
+        }
         return result;
     }
 };
 } // namespace
-extern "C" GgufBackend *forge_gguf_v2() {
+extern "C" GgufBackend *forge_gguf_v3() {
     return new Llama;
 }
 } // namespace bv

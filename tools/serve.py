@@ -101,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/tokenize"):
+        if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/tokenize", "/v1/prewarm"):
             self.send_error(404)
             return
         self.started = False
@@ -112,8 +112,18 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict) or body.get("model", self.server.name) != self.server.name:
                 raise ValueError("invalid request or model name")
+            gguf = self.server.meta.get("format") == "GGUF"
+            if self.path == "/v1/prewarm":
+                if not gguf:
+                    raise ValueError("prewarm requires a GGUF model")
+                if set(body) - {"model", "prompt", "messages"} or ("prompt" in body) == ("messages" in body):
+                    raise ValueError("prewarm expects only a prompt or messages and optional model")
+                key = "messages" if "messages" in body else "prompt"
+                result, = self.server.worker.request({"prewarm": True, key: body[key]})
+                self.send_json(result)
+                return
             chat = self.path == "/v1/chat/completions"
-            if chat and self.server.meta.get("format") == "GGUF":
+            if chat and gguf:
                 inputs = dict(messages=body.get("messages"))
             else:
                 prompt = format_chat(body.get("messages")) if chat else body.get("prompt", body.get("text"))
@@ -126,6 +136,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             known = {"model", "stream", "temperature", "top_p", "n", "max_tokens",
                      "max_completion_tokens", "messages" if chat else "prompt"}
+            if gguf and "cache" in body:
+                known.add("cache")
+                inputs["cache"] = body["cache"]
             if set(body) - known:
                 raise ValueError("unsupported fields: " + ", ".join(sorted(set(body) - known)))
             if body.get("temperature", 0) != 0 or body.get("top_p", 1) != 1 or body.get("n", 1) != 1:

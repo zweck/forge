@@ -51,7 +51,7 @@ gguf="$HOME/models/model.gguf"
     --chat 'Write a Python binary search.' --max-tokens 128 --json
 ```
 
-Qwen3 and GGUF default to greedy generation on CPU, a context of up to 512 positions and 32 output tokens. Use `batch` to keep the model loaded. The native Qwen path can reuse the preceding prompt prefix. GGUF starts a fresh sequence for each request.
+Qwen3 and GGUF default to greedy generation on CPU, a context of up to 512 positions and 32 output tokens. Use `batch` to keep the model loaded. Native Qwen can reuse the preceding prompt prefix. GGUF starts fresh until you [prewarm a document](docs/build.md#prewarm-a-gguf-document) in the same batch or server process.
 
 ```bash
 ./forge batch "$model" <<'JSON'
@@ -69,6 +69,20 @@ curl -sS http://127.0.0.1:8088/v1/chat/completions \
 ```
 
 Use trusted local checkpoints. This experimental single-user server has no authentication. Keep it on loopback. See [security guidance](SECURITY.md) before running a service.
+
+### Prewarm a GGUF document
+
+Send the document once with `"prewarm":true` to process its prefix without generating an answer. Include the same document at the start of each question. Forge checks the actual token IDs and reports the number it skipped in `reused`.
+
+```bash
+./forge batch "$gguf" --context 2048 <<'JSON'
+{"prewarm":true,"chat":"Dispatch notes. Cedar has reference 461928. Orchid has reference 783205."}
+{"chat":"Dispatch notes. Cedar has reference 461928. Orchid has reference 783205.\nWhat is Cedar's reference?"}
+{"chat":"Dispatch notes. Cedar has reference 461928. Orchid has reference 783205.\nWhat is Orchid's reference?"}
+JSON
+```
+
+The local server supports [`POST /v1/prewarm`](docs/build.md#prewarm-a-gguf-document) with `messages` or `prompt`. Each worker holds one document in memory. A different prefix, `"cache":false` on a completion, or a restart discards it.
 
 ## Measured decode speed
 

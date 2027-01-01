@@ -11,7 +11,7 @@ import numpy as np
 BIN = Path(__file__).resolve().parents[1] / "zweck-forge"
 
 
-def fixture(path, split):
+def fixture(path, split, attention=False):
     # With zero attention and MLP weights, the residual is a one-hot token.
     # A shifted output head makes each greedy step increment the input ID.
     w = gguf.GGUFWriter(path, "llama", split_max_tensors=6 if split else 0)
@@ -37,7 +37,11 @@ def fixture(path, split):
     for key in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
         w.add_tensor(key + ".weight", np.ones(64, dtype=np.float32))
     for key in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
-        w.add_tensor("blk.0." + key + ".weight", np.zeros((64, 64), dtype=np.float32))
+        matrix = np.zeros((64, 64), dtype=np.float32)
+        if attention and key in ("attn_v", "attn_output"):
+            # Uniform attention lets us detect stale history in the output logits.
+            np.fill_diagonal(matrix, 0.25)
+        w.add_tensor("blk.0." + key + ".weight", matrix)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -51,6 +55,45 @@ def invoke(*args, data=None, error=None):
         return
     assert result.returncode == 0, (args, result.stderr)
     return json.loads(result.stdout) if data is None else [json.loads(s) for s in result.stdout.splitlines()]
+
+
+def check_prewarm(model, flags):
+    def run(*rows, extra=()):
+        return invoke("batch", model, "--context", "256", "--prefill-batch", "64", *flags, *extra,
+                      data="".join(json.dumps(r) + "\n" for r in rows))
+
+    doc = [3, 4] * 68
+    pre = dict(ids=doc, prewarm=True)
+    a = dict(ids=doc + [9], max_tokens=3, logits=True)
+    b = dict(a, ids=doc + [15] * 45)
+    edited = dict(a, ids=[6] * 128 + a["ids"][128:])
+    cold_a, cold_b, cold_edit = run(a, b, edited)
+    assert cold_a["logits"] != cold_edit["logits"]
+    append = dict(a, ids=a["ids"] + cold_a["tokens"] + [8])
+    rows = run(pre, pre, a, append, b, a, edited, a, pre, dict(a, cache=False), a)
+    assert rows[0]["prewarmed"] and rows[0]["cached_tokens"] == 128 and "tokens" not in rows[0]
+    evaluated = len(a["ids"]) + len(cold_a["tokens"]) - 1
+    assert [row["reused"] for row in rows] == [0, 128, 128, evaluated, 128, 128, 0, 0, 0, 0, 0]
+    for index, expected in [(2, cold_a), (4, cold_b), (5, cold_a), (6, cold_edit),
+                            (7, cold_a), (9, cold_a), (10, cold_a)]:
+        assert rows[index]["tokens"] == expected["tokens"]
+        np.testing.assert_allclose(rows[index]["logits"], expected["logits"], rtol=1e-5, atol=1e-5)
+    invalid = [dict(pre, **x) for x in (dict(ids=[]), dict(ids=[3] * 257), dict(cache=False),
+                                         dict(stream=True), dict(tokenize=True), dict(prewarm="yes"),
+                                         dict(ids=[32]), dict(logits=True), dict(max_tokens=1))]
+    rows = run(pre, *invalid, dict(a, max_tokens=256), dict(prompt="ABC", tokenize=True), a)
+    assert all("error" in row for row in rows[1:-2]) and rows[-1]["reused"] == 128
+    disabled, fresh = run(pre, a, extra=["--no-cache"])
+    assert "error" in disabled and fresh["reused"] == 0
+    short, exact, full, shorter = run(dict(ids=[3, 4], prewarm=True), dict(ids=[3, 4], max_tokens=1),
+                                      dict(ids=[3] * 256, max_tokens=1), dict(ids=[3], max_tokens=1))
+    assert short["cached_tokens"] == exact["reused"] == full["reused"] == 1
+    assert shorter["reused"] == 0
+    longer = dict(pre, ids=doc + [7] * 60)
+    replacement = dict(pre, ids=edited["ids"])
+    rows = run(pre, longer, dict(a, ids=longer["ids"]), replacement, edited)
+    assert [row["reused"] for row in rows] == [0, 128, 192, 0, 128]
+    assert rows[-1]["tokens"] == cold_edit["tokens"]
 
 
 def check(path, cuda):
@@ -95,10 +138,13 @@ def check(path, cuda):
     invoke("inspect", path, error="multiple GGUF")
     answer = invoke("generate", path / "single.gguf", "--prompt", "ABC", "--max-tokens", "3", "--json")
     assert answer["tokens"] == [6, 7, 8] and answer["text"] == "DEF", answer
+    fixture(path / "attention.gguf", False, attention=True)
+    for flags in ([[], ["--cuda"]] if cuda else [[]]):
+        check_prewarm(path / "attention.gguf", flags)
     (path / "bad.gguf").write_bytes(b"broken")
     invoke("inspect", path / "bad.gguf", error="invalid GGUF")
     return dict(family=meta["family"], devices=modes, split=meta["shards"], single=answer["text"],
-                malformed_input_and_recovery=True, tiled_prefill=True, eos=True)
+                malformed_input_and_recovery=True, tiled_prefill=True, eos=True, prewarm=True)
 
 
 if __name__ == "__main__":

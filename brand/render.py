@@ -12,8 +12,11 @@ INK = '#0c0a0e'
 
 
 def label(x, y, text, size, color, weight=700):
+    # Chromium collapses leading and repeated spaces even with xml:space="preserve".
+    # Use a non-breaking space for each blank cell in the SVG.
+    content = escape(text).replace(' ', '&#160;')
     return (f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" '
-            f'fill="{color}">{escape(text)}</text>')
+            f'fill="{color}">{content}</text>')
 
 
 def art(lines, x, y, step, size, colors):

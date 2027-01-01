@@ -1,0 +1,5 @@
+{
+    "Python": "Write a Python LRU cache with capacity checks and a short example. Explain how it works in detail.",
+    "Rust": "Write a Rust function to parse CSV records with quoted commas. Include tests and explain edge cases.",
+    "JavaScript": "Write a JavaScript debounce utility with cancellation, examples and tests. Explain how the timer works."
+}

@@ -1,0 +1,835 @@
+namespace ink
+
+pub extern service Device {
+    fn top(x: [f32], repetitions: u64, mut times: [f32]) -> u64 = "ink_cuda_top"
+}
+
+// One upload, repeated selections from resident logits, one result download.
+// A separate timing includes both transfers and synchronization.
+@export("ink_gpu")
+pub fn gpu(logits: [f32], n: u64, mut times: [f32]) -> u64 needs { Device } {
+    if logits.len() != VOCAB || n == 0 || n > 10000 || times.len() != 2 { return BAD }
+    Device.top(logits, n, mut times)
+}
+
+pub extern service MixerDevice {
+    fn run(mut state: [f32], packed: [f32], mut y: [f32], n: u64, mut timing: [f32]) -> u64 = "ink_cuda_delta"
+}
+
+// Packed input = q, k, v, beta, decay. Repeat the same token to measure
+// successive resident state transitions, capturing the final output and state.
+@export("ink_gpu_delta")
+pub fn gpu_delta(mut state: [f32], packed: [f32], mut y: [f32], n: u64, mut timing: [f32]) -> u64 needs { MixerDevice } {
+    if state.len()!=MATRIX || packed.len()!=16992 || y.len()!=H*V || n==0 || n>10000 || timing.len()!=2 { return 0 }
+    MixerDevice.run(mut state,packed,mut y,n,mut timing)
+}
+
+// GPU-resident 40-block NemoChonk backend driven by Blood.
+// All weights, recurrent/KV states, snapshots and activation buffers stay in
+// device memory; Blood owns the layer graph, batched prefill schedule,
+// CUDA Graph capture/replay lifecycle, reasoning budget policy, bare-code FSA,
+// and exact prefix reuse checks.
+pub extern service GpuGraph {
+    // Single-token / CUDA-Graph-capturable ops
+    fn embed(token: u64) -> u64 = "ink_gpu_embed"
+    fn embed_dev() -> u64 = "ink_gpu_embed_dev"
+    fn combine(id: u64, dst: u64) -> u64 = "ink_gpu_combine"
+    fn write_back(id: u64, src: u64) -> u64 = "ink_gpu_write_back"
+    fn write_back_add(id: u64, src_a: u64, src_b: u64) -> u64 = "ink_gpu_write_back_add"
+    fn wb_combine(wb_id: u64, src: u64, comb_id: u64, dst: u64) -> u64 = "ink_gpu_wb_combine"
+    fn wb_combine2(sc_id: u64, wb_id: u64, src: u64, y_id: u64) -> u64 = "ink_gpu_wb_combine2"
+    fn wb_add_combine(wb_id: u64, src_a: u64, src_b: u64, comb_id: u64, dst: u64) -> u64 = "ink_gpu_wb_add_combine"
+    fn mv(id: u64, src: u64, dst: u64, round_out: u64) -> u64 = "ink_gpu_mv"
+    fn mv_act(id: u64, src: u64, dst: u64) -> u64 = "ink_gpu_mv_act"
+    fn mv_rec(id: u64) -> u64 = "ink_gpu_mv_rec"
+    fn mv_attn(id: u64) -> u64 = "ink_gpu_mv_attn"
+    fn mv_moe_in(id: u64) -> u64 = "ink_gpu_mv_moe_in"
+    fn conv_norm(rec_idx: u64, part: u64, id: u64, buf: u64, n: u64, norm_mode: u64) -> u64 = "ink_gpu_conv_norm"
+    fn conv_norm_qkv(rec_idx: u64, id: u64) -> u64 = "ink_gpu_conv_norm_qkv"
+    fn delta(rec_idx: u64, id: u64) -> u64 = "ink_gpu_delta_step"
+    fn gated_norm(id_norm: u64) -> u64 = "ink_gpu_gated_norm"
+    fn attention_dsa(kv_idx: u64, pos: u64, id: u64) -> u64 = "ink_gpu_attention_dsa"
+    fn attention_dsa_dev(kv_idx: u64, id: u64) -> u64 = "ink_gpu_attention_dsa_dev"
+    fn act_ffn(buf: u64, width: u64) -> u64 = "ink_gpu_act_ffn"
+    fn route(id_bias: u64) -> u64 = "ink_gpu_route_step"
+    fn moe_experts(layer_base: u64, id_norm: u64) -> u64 = "ink_gpu_moe_experts"
+    fn shared_ffn_async(id: u64) -> u64 = "ink_gpu_shared_ffn_async"
+    fn aux_join() -> u64 = "ink_gpu_aux_join"
+    fn add_bf(dst: u64, rhs: u64, n: u64) -> u64 = "ink_gpu_add_bf"
+    fn argmax() -> u64 = "ink_gpu_argmax"
+    fn argmax_masked(ban_mask: u64) -> u64 = "ink_gpu_argmax_masked"
+    fn select_dev() -> u64 = "ink_gpu_select_dev"
+    fn sync() -> u64 = "ink_gpu_sync"
+
+    // CUDA Graph capture & replay
+    fn graphs_enabled() -> u64 = "ink_gpu_graphs_enabled"
+    fn has_graph(kind: u64) -> u64 = "ink_gpu_has_graph"
+    fn capture_begin(kind: u64) -> u64 = "ink_gpu_capture_begin"
+    fn capture_end(kind: u64) -> u64 = "ink_gpu_capture_end"
+    fn replay_step(pos: u64, token: u64) -> u64 = "ink_gpu_replay_step"
+    fn replay_step_select(pos: u64, token: u64, ban_mask: u64, use_masked: u64) -> u64 = "ink_gpu_replay_step_select"
+
+    // Batched prefill ops (cuBLASLt BF16 GEMM + head-major GDP3 + BN=64 WMMA MXFP4 MoE + TC DSA/MQA)
+    fn batch_cap() -> u64 = "ink_gpu_batch_cap"
+    fn batch_begin(pos: u64, tokens: [u32]) -> u64 = "ink_gpu_batch_begin"
+    fn b_combine(id: u64, dst: u64) -> u64 = "ink_gpu_b_combine"
+    fn b_combine_last(id: u64, dst: u64) -> u64 = "ink_gpu_b_combine_last"
+    fn b_write_back(id: u64, src: u64) -> u64 = "ink_gpu_b_write_back"
+    fn b_write_back_add(id: u64, src_a: u64, src_b: u64) -> u64 = "ink_gpu_b_write_back_add"
+    fn b_wb_combine(wb_id: u64, src: u64, comb_id: u64, dst: u64) -> u64 = "ink_gpu_b_wb_combine"
+    fn b_wb_combine2(sc_id: u64, wb_id: u64, src: u64, y_id: u64) -> u64 = "ink_gpu_b_wb_combine2"
+    fn b_wb_add_combine(wb_id: u64, src_a: u64, src_b: u64, comb_id: u64, dst: u64) -> u64 = "ink_gpu_b_wb_add_combine"
+    fn b_mm(id: u64, src: u64, dst: u64, round_out: u64) -> u64 = "ink_gpu_b_mm"
+    fn b_mm_rec(id: u64) -> u64 = "ink_gpu_b_mm_rec"
+    fn b_mm_attn(id: u64) -> u64 = "ink_gpu_b_mm_attn"
+    fn b_conv_norm(rec_idx: u64, part: u64, id: u64, buf: u64, n: u64, norm_mode: u64) -> u64 = "ink_gpu_b_conv_norm"
+    fn b_conv_norm_qkv(rec_idx: u64, id: u64) -> u64 = "ink_gpu_b_conv_norm_qkv"
+    fn b_delta(rec_idx: u64, id: u64) -> u64 = "ink_gpu_b_delta"
+    fn b_gated_norm(id_norm: u64) -> u64 = "ink_gpu_b_gated_norm"
+    fn b_attention_dsa(kv_idx: u64, id: u64) -> u64 = "ink_gpu_b_attention_dsa"
+    fn b_act_ffn(buf: u64, width: u64) -> u64 = "ink_gpu_b_act_ffn"
+    fn b_route(id_bias: u64) -> u64 = "ink_gpu_b_route"
+    fn b_moe_experts(layer_base: u64, id_norm: u64) -> u64 = "ink_gpu_b_moe_experts"
+    fn b_shared_ffn_async(id: u64) -> u64 = "ink_gpu_b_shared_ffn_async"
+
+    // Native MTP speculative decoding & W=2..5 verify ops
+    fn mtp_enabled() -> u64 = "ink_gpu_mtp_enabled"
+    fn mtp_loaded() -> u64 = "ink_gpu_mtp_loaded"
+    fn mtp_prefill_sync(pos: u64, tokens: [u32]) -> u64 = "ink_gpu_mtp_prefill_sync"
+    fn mtp_step_sync(pos: u64, token: u64, phase: u64) -> u64 = "ink_gpu_mtp_step_sync"
+    fn mtp_draft(sync_pos: u64, n_sync: u64, sync_toks: [u32], from_verify: u64, depth: u64, ban_mask0: u64, ban_mask_next: u64, use_masked: u64, mut drafts_out: [u32]) -> u64 = "ink_gpu_mtp_draft"
+    fn verify_select(pos: u64, toks: [u32], bms: [u64], masked: [u64], mut packed_out: [u64]) -> u64 = "ink_gpu_verify_select"
+    fn verify_commit(pos: u64, width: u64, accept_n: u64, flush_mtp: u64, mtp_sync_pos: u64, sync_toks: [u32]) -> u64 = "ink_gpu_verify_commit"
+    fn mtp_record_round(drafted: u64, accepted: u64) -> u64 = "ink_gpu_mtp_record_round"
+    fn mtp_q_reset() -> u64 = "ink_gpu_mtp_q_reset"
+    fn mtp_q_has() -> u64 = "ink_gpu_mtp_q_has"
+    fn mtp_q_pop() -> u64 = "ink_gpu_mtp_q_pop"
+    fn mtp_q_set(packed: [u64], sync_pos: u64, sync_toks: [u32], from_verify: u64) -> u64 = "ink_gpu_mtp_q_set"
+    fn mtp_q_get_sync(mut meta_out: [u64], mut toks_out: [u32]) -> u64 = "ink_gpu_mtp_q_get_sync"
+}
+
+priv const BUF_Y: u64 = 1
+priv const BUF_UPDATE: u64 = 2
+priv const BUF_SHORTCUT: u64 = 3
+priv const BUF_ROUTED: u64 = 4
+priv const BUF_Q: u64 = 5
+priv const BUF_K: u64 = 6
+priv const BUF_V: u64 = 7
+priv const BUF_ATTN_Y: u64 = 8
+priv const BUF_BETA: u64 = 9
+priv const BUF_DECAY: u64 = 10
+priv const BUF_GATE: u64 = 11
+priv const BUF_FFN_H: u64 = 12
+priv const BUF_ROUTER_Z: u64 = 13
+priv const BUF_LOW: u64 = 14
+priv const BUF_ACCUM: u64 = 15
+priv const BUF_HIDDEN: u64 = 16
+priv const BUF_LOGITS: u64 = 17
+
+// ---------------- Single-token decode graph (eager or CUDA Graph DAG) ----------------
+
+priv fn gpu_recurrent(rec_idx: u64, id: u64) needs { GpuGraph } {
+    assert GpuGraph.mv_rec(id) == 1
+    assert GpuGraph.conv_norm_qkv(rec_idx, id) == 1
+    assert GpuGraph.delta(rec_idx, id) == 1
+    assert GpuGraph.gated_norm(id+16) == 1
+    assert GpuGraph.mv(id+7, BUF_ATTN_Y, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_attend(kv_idx: u64, pos: u64, id: u64, use_dev: bool) needs { GpuGraph } {
+    assert GpuGraph.mv_attn(id) == 1
+    if use_dev { assert GpuGraph.attention_dsa_dev(kv_idx, id) == 1 }
+    else { assert GpuGraph.attention_dsa(kv_idx, pos, id) == 1 }
+    assert GpuGraph.mv(id+7, BUF_ATTN_Y, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_feed(id: u64) needs { GpuGraph } {
+    assert GpuGraph.mv_act(id, BUF_Y, BUF_FFN_H) == 1
+    assert GpuGraph.mv(id+1, BUF_FFN_H, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_mixture(id: u64) needs { GpuGraph } {
+    assert GpuGraph.mv_moe_in(id) == 1
+    assert GpuGraph.route(id+26) == 1
+    assert GpuGraph.moe_experts(id, id+28) == 1
+    assert GpuGraph.mv(id+29, BUF_ACCUM, BUF_ROUTED, 1) == 1
+}
+
+// Each block assumes BUF_Y is already populated by the previous block's fused
+// write_back+combine (or block 0's initial combine), and ends by fusing its own
+// final write_back with the next block's combine(next_comb_id, next_dst).
+priv fn gpu_block(layer: u64, pos: u64, rec_idx: u64, kv_idx: u64, is_kv: bool, use_dev: bool, next_comb_id: u64, next_dst: u64) needs { GpuGraph } {
+    let id = 2048 * layer
+    if is_kv { gpu_attend(kv_idx, pos, id, use_dev) }
+    else { gpu_recurrent(rec_idx, id) }
+    let dense = layer==0 || layer==2 || layer==68 || layer==70
+    let standalone = layer==4 || layer==11 || layer==20 || layer==29 || layer==38 || layer==47 || layer==56 || layer==63
+    if standalone {
+        assert GpuGraph.wb_combine(id+2, BUF_UPDATE, next_comb_id, next_dst) == 1
+        return
+    }
+    if dense {
+        assert GpuGraph.wb_combine(id+2, BUF_UPDATE, id+17, BUF_Y) == 1
+        gpu_feed(id+21)
+        assert GpuGraph.wb_combine(id+19, BUF_UPDATE, next_comb_id, next_dst) == 1
+    } else {
+        // Fuse combine(shortcut) + write_back + combine(y) into 1 kernel
+        assert GpuGraph.wb_combine2(id+23, id+2, BUF_UPDATE, id+17) == 1
+        // Fork Shared FFN onto aux_stream concurrently with Routed MoE on main stream
+        assert GpuGraph.shared_ffn_async(id+21) == 1
+        gpu_mixture(id)
+        assert GpuGraph.aux_join() == 1
+        // Fuse add_bf(update, routed) + write_back + next block's combine into 1 kernel
+        assert GpuGraph.wb_add_combine(id+19, BUF_UPDATE, BUF_ROUTED, next_comb_id, next_dst) == 1
+    }
+}
+
+priv fn gpu_step_body(pos: u64, token: u64, use_dev: bool) needs { GpuGraph } {
+    if use_dev { assert GpuGraph.embed_dev() == 1 }
+    else { assert GpuGraph.embed(token) == 1 }
+    assert GpuGraph.combine(2048 * BLOCKS[0], BUF_Y) == 1
+    let rec_idx: u64 = 0
+    let kv_idx: u64 = 0
+    for i in 0..40 {
+        let layer = BLOCKS[i]
+        let is_kv = layer==5 || layer==12 || layer==21 || layer==30 || layer==39 || layer==48 || layer==57 || layer==64
+        let next_comb_id = if i + 1 < 40 { 2048 * BLOCKS[i + 1] } else { TAIL + 1 }
+        let next_dst = if i + 1 < 40 { BUF_Y } else { BUF_HIDDEN }
+        gpu_block(layer, pos, rec_idx, kv_idx, is_kv, use_dev, next_comb_id, next_dst)
+        if is_kv { kv_idx += 1 } else { rec_idx += 1 }
+    }
+}
+
+priv fn ensure_step_graph() needs { GpuGraph } {
+    if GpuGraph.has_graph(0) == 1 { return }
+    assert GpuGraph.capture_begin(0) == 1
+    gpu_step_body(0, 0, true)
+    assert GpuGraph.capture_end(0) == 1
+}
+
+priv fn ensure_step_select_graph() needs { GpuGraph } {
+    if GpuGraph.has_graph(1) == 1 { return }
+    assert GpuGraph.capture_begin(1) == 1
+    gpu_step_body(0, 0, true)
+    assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1
+    assert GpuGraph.select_dev() == 1
+    assert GpuGraph.capture_end(1) == 1
+}
+
+priv fn gpu_step_run(pos: u64, token: u64) needs { GpuGraph } {
+    let has_mtp = GpuGraph.mtp_loaded() == 1
+    if has_mtp {
+        assert GpuGraph.mtp_step_sync(pos, token, 0) == 1
+    }
+    if GpuGraph.graphs_enabled() == 1 {
+        ensure_step_graph()
+        assert GpuGraph.replay_step(pos, token) == 1
+    } else {
+        gpu_step_body(pos, token, false)
+    }
+    if has_mtp {
+        assert GpuGraph.mtp_step_sync(pos, token, 1) == 1
+    }
+}
+
+priv fn gpu_step_select_one(step_pos: u64, token: u64, bm: u64, masked: u64, use_graphs: bool, skip_mtp_pre: bool) -> u64 needs { GpuGraph } {
+    let has_mtp = GpuGraph.mtp_loaded() == 1
+    if has_mtp && !skip_mtp_pre {
+        assert GpuGraph.mtp_step_sync(step_pos, token, 0) == 1
+    }
+    let packed: u64 = BAD
+    if use_graphs {
+        ensure_step_select_graph()
+        packed = GpuGraph.replay_step_select(step_pos, token, bm, masked)
+    } else {
+        gpu_step_body(step_pos, token, false)
+        assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1
+        if masked == 1 {
+            packed = GpuGraph.argmax_masked(bm)
+        } else {
+            packed = GpuGraph.argmax()
+        }
+    }
+    if has_mtp {
+        assert GpuGraph.mtp_step_sync(step_pos, token, 1) == 1
+    }
+    packed
+}
+
+// Run one MTP speculative draft + W-token main-model verify + commit round.
+// Populates the per-stream queue with accept_n (>= 1) verified packed tokens.
+priv fn gpu_mtp_run_round(
+    step_pos: u64, i: u64, cap: u64, reserve: u64, size: u64,
+    bare: bool, thinking: bool, started: bool, bt_run: u64, tilde_run: u64,
+    prev_tok: u64, meta: [u32], use_graphs: bool
+) needs { GpuGraph } {
+    let mtp_d = GpuGraph.mtp_enabled()
+    let d_eff: u64 = 0
+    for k in 1..(mtp_d + 1) {
+        if i + k < cap && step_pos + 1 + k <= size && forced(i + k, cap, reserve, thinking) == BAD {
+            d_eff = k
+        } else {
+            break
+        }
+    }
+
+    let qmeta: [u64; 3] = [0; 3]
+    let qtoks: [u32; 5] = [0; 5]
+    assert GpuGraph.mtp_q_get_sync(mut qmeta, mut qtoks) == 1
+    let sync_pos = qmeta[0]
+    let n_sync = qmeta[1]
+    let from_ver = qmeta[2]
+    if n_sync == 0 {
+        sync_pos = step_pos - 1
+        n_sync = 1
+        qtoks[0] = prev_tok.to_u32()
+        from_ver = 0
+    }
+
+    let draft_masked: u64 = if bare && !thinking { 1 } else { 0 }
+    let bm0: u64 = if draft_masked == 1 { fence_ban_mask(started, bt_run, tilde_run, false) } else { 0 }
+    let bm_next: u64 = if draft_masked == 1 { fence_ban_mask(true, 0, 0, false) } else { 0 }
+
+    let drafts: [u32; 4] = [0; 4]
+    assert GpuGraph.mtp_draft(sync_pos, n_sync, qtoks[0..n_sync], from_ver, d_eff, bm0, bm_next, draft_masked, mut drafts[0..d_eff]) == 1
+
+    // Build exact per-row bare-code FSA masks for verified draft chain
+    let v_toks: [u32; 5] = [0; 5]
+    let v_bms: [u64; 5] = [0; 5]
+    let v_masked: [u64; 5] = [0; 5]
+    v_toks[0] = prev_tok.to_u32()
+    v_masked[0] = draft_masked
+    v_bms[0] = bm0
+
+    let sim_thk = thinking
+    let sim_st = started
+    let sim_bt = bt_run
+    let sim_tl = tilde_run
+    let w: u64 = 1
+    for k in 0..d_eff {
+        let dk = drafts[k].to_u64()
+        if dk == EOS { break }
+        if sim_thk && dk == CLOSE {
+            sim_thk = false
+            sim_st = false
+            sim_bt = 0
+            sim_tl = 0
+        } else if dk < 1000 {
+            break
+        } else if bare && !sim_thk {
+            let mb = meta[dk].to_u64()
+            sim_st = fence_next_started(sim_st, mb)
+            sim_bt = fence_next_bt(sim_bt, mb)
+            sim_tl = fence_next_tilde(sim_tl, mb)
+        }
+        if i + w >= cap || forced(i + w, cap, reserve, sim_thk) != BAD {
+            break
+        }
+        v_toks[w] = dk.to_u32()
+        let wm: u64 = if bare && !sim_thk { 1 } else { 0 }
+        v_masked[w] = wm
+        v_bms[w] = if wm == 1 { fence_ban_mask(sim_st, sim_bt, sim_tl, false) } else { 0 }
+        w += 1
+    }
+
+    // If draft[0] was EOS or invalid control token (w == 1), run exact single-token step
+    // (skipping mtp pre-sync since mtp_draft already synced row step_pos - 1).
+    if w == 1 {
+        let pk0 = gpu_step_select_one(step_pos, prev_tok, bm0, draft_masked, use_graphs, true)
+        let one_pk: [u64; 1] = [pk0]
+        let empty_st: [u32; 1] = [0]
+        assert GpuGraph.mtp_q_set(one_pk[0..1], 0, empty_st[0..0], 0) == 1
+        return
+    }
+
+    let v_packed: [u64; 5] = [0; 5]
+    assert GpuGraph.verify_select(step_pos, v_toks[0..w], v_bms[0..w], v_masked[0..w], mut v_packed[0..w]) == 1
+
+    let acc_packed: [u64; 5] = [0; 5]
+    let next_sync: [u32; 5] = [0; 5]
+    let accept_n: u64 = 0
+    let acc_drafts: u64 = 0
+    let cur_thk = thinking
+    let hit_stop = false
+
+    for r in 0..w {
+        let pk = v_packed[r]
+        let vt = pk & 4294967295
+        acc_packed[accept_n] = pk
+        next_sync[accept_n] = vt.to_u32()
+        accept_n += 1
+
+        let is_stop = vt == BAD || vt == EOS || (i + accept_n >= cap)
+        if !is_stop {
+            if cur_thk && vt == CLOSE {
+                cur_thk = false
+            } else if vt < 1000 {
+                is_stop = true
+            }
+        }
+        if is_stop {
+            hit_stop = true
+            break
+        }
+        if r + 1 < w {
+            if vt == v_toks[r + 1].to_u64() {
+                acc_drafts += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    assert GpuGraph.mtp_record_round(w - 1, acc_drafts) == 1
+    let next_i = i + accept_n
+    let can_next_mtp = !hit_stop && (next_i + 1 < cap) && (step_pos + accept_n + 2 <= size) && (forced(next_i, cap, reserve, cur_thk) == BAD) && (forced(next_i + 1, cap, reserve, cur_thk) == BAD)
+    let need_flush = !can_next_mtp
+    assert GpuGraph.verify_commit(step_pos, w, accept_n, if need_flush { 1 } else { 0 }, step_pos, next_sync[0..accept_n]) == 1
+    if need_flush {
+        let empty_st: [u32; 1] = [0]
+        assert GpuGraph.mtp_q_set(acc_packed[0..accept_n], 0, empty_st[0..0], 0) == 1
+    } else {
+        assert GpuGraph.mtp_q_set(acc_packed[0..accept_n], step_pos, next_sync[0..accept_n], 1) == 1
+    }
+}
+
+// ---------------- Batched GPU prefill graph (chunked over T <= batch_cap) ----------------
+
+priv fn gpu_b_recurrent(rec_idx: u64, id: u64) needs { GpuGraph } {
+    assert GpuGraph.b_mm_rec(id) == 1
+    assert GpuGraph.b_conv_norm_qkv(rec_idx, id) == 1
+    assert GpuGraph.b_delta(rec_idx, id) == 1
+    assert GpuGraph.b_gated_norm(id+16) == 1
+    assert GpuGraph.b_mm(id+7, BUF_ATTN_Y, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_b_attend(kv_idx: u64, id: u64) needs { GpuGraph } {
+    assert GpuGraph.b_mm_attn(id) == 1
+    assert GpuGraph.b_attention_dsa(kv_idx, id) == 1
+    assert GpuGraph.b_mm(id+7, BUF_ATTN_Y, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_b_feed(id: u64, width: u64) needs { GpuGraph } {
+    assert GpuGraph.b_mm(id, BUF_Y, BUF_FFN_H, 1) == 1
+    assert GpuGraph.b_act_ffn(BUF_FFN_H, width) == 1
+    assert GpuGraph.b_mm(id+1, BUF_FFN_H, BUF_UPDATE, 1) == 1
+}
+
+priv fn gpu_b_mixture(id: u64) needs { GpuGraph } {
+    assert GpuGraph.b_mm(id+25, BUF_SHORTCUT, BUF_ROUTER_Z, 0) == 1
+    assert GpuGraph.b_route(id+26) == 1
+    assert GpuGraph.b_mm(id+27, BUF_SHORTCUT, BUF_LOW, 1) == 1
+    assert GpuGraph.b_moe_experts(id, id+28) == 1
+    assert GpuGraph.b_mm(id+29, BUF_ACCUM, BUF_ROUTED, 1) == 1
+}
+
+priv fn gpu_b_block(layer: u64, rec_idx: u64, kv_idx: u64, is_kv: bool, next_comb_id: u64, next_dst: u64) needs { GpuGraph } {
+    let id = 2048 * layer
+    if is_kv { gpu_b_attend(kv_idx, id) }
+    else { gpu_b_recurrent(rec_idx, id) }
+    let dense = layer==0 || layer==2 || layer==68 || layer==70
+    let standalone = layer==4 || layer==11 || layer==20 || layer==29 || layer==38 || layer==47 || layer==56 || layer==63
+    if standalone {
+        assert GpuGraph.b_wb_combine(id+2, BUF_UPDATE, next_comb_id, next_dst) == 1
+        return
+    }
+    if dense {
+        assert GpuGraph.b_wb_combine(id+2, BUF_UPDATE, id+17, BUF_Y) == 1
+        gpu_b_feed(id+21, 12288)
+        assert GpuGraph.b_wb_combine(id+19, BUF_UPDATE, next_comb_id, next_dst) == 1
+    } else {
+        assert GpuGraph.b_wb_combine2(id+23, id+2, BUF_UPDATE, id+17) == 1
+        assert GpuGraph.b_shared_ffn_async(id+21) == 1
+        gpu_b_mixture(id)
+        assert GpuGraph.aux_join() == 1
+        assert GpuGraph.b_wb_add_combine(id+19, BUF_UPDATE, BUF_ROUTED, next_comb_id, next_dst) == 1
+    }
+}
+
+priv fn gpu_prefill_chunk(pos: u64, chunk: [u32], emit_hidden: bool) needs { GpuGraph } {
+    assert GpuGraph.batch_begin(pos, chunk) == 1
+    assert GpuGraph.b_combine(2048 * BLOCKS[0], BUF_Y) == 1
+    let rec_idx: u64 = 0
+    let kv_idx: u64 = 0
+    for i in 0..40 {
+        let layer = BLOCKS[i]
+        let is_kv = layer==5 || layer==12 || layer==21 || layer==30 || layer==39 || layer==48 || layer==57 || layer==64
+        let next_comb_id = if i + 1 < 40 { 2048 * BLOCKS[i + 1] } else { TAIL + 1 }
+        let next_dst = if i + 1 < 40 { BUF_Y } else if emit_hidden { BUF_HIDDEN } else { 0 }
+        gpu_b_block(layer, rec_idx, kv_idx, is_kv, next_comb_id, next_dst)
+        if is_kv { kv_idx += 1 } else { rec_idx += 1 }
+    }
+    if GpuGraph.mtp_loaded() == 1 {
+        assert GpuGraph.mtp_prefill_sync(pos, chunk) == 1
+    }
+}
+
+priv fn gpu_prefill_range(pos: u64, seq: [u32]) needs { GpuGraph } {
+    let cap = GpuGraph.batch_cap()
+    assert cap >= 1
+    let off: u64 = 0
+    while off < seq.len() {
+        let rem = seq.len() - off
+        let n = if rem > cap { cap } else { rem }
+        let last = (off + n) == seq.len()
+        gpu_prefill_chunk(pos + off, seq[off..(off + n)], last)
+        off += n
+    }
+}
+
+// ---------------- Exported Blood GPU entry points ----------------
+
+@export("ink_gpu_step")
+pub fn gpu_advance(pos: u64, token: u64, size: u64) -> u64 needs { GpuGraph } {
+    if size>LIMIT || pos>=size || token>=VOCAB { return 0 }
+    gpu_step_run(pos, token)
+    if GpuGraph.sync() != 1 { return 0 }
+    1
+}
+
+@export("ink_gpu_prefill")
+pub fn gpu_prefill(pos: u64, prefix: [u32], size: u64) -> u64 needs { GpuGraph } {
+    if size>LIMIT || pos>=size || prefix.len()==0 || prefix.len()>size-pos { return 0 }
+    for i in 0..prefix.len() { if prefix[i].to_u64()>=VOCAB { return 0 } }
+    gpu_prefill_range(pos, prefix)
+    if GpuGraph.sync() != 1 { return 0 }
+    1
+}
+
+@export("ink_gpu_logits")
+pub fn gpu_project() -> u64 needs { GpuGraph } {
+    assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1
+    if GpuGraph.sync() != 1 { return 0 }
+    1
+}
+
+priv fn gpu_decode_impl(pos: u64, suffix: [u32], size: u64, reserve: u64, bare: bool, meta: [u32], mut tokens: [u32], mut info: [u64]) -> u64 needs { GpuGraph } {
+    let cap = tokens.len()
+    let expected_info: u64 = if bare { 8 } else { 7 }
+    if size>LIMIT || pos>=size || suffix.len()==0 || suffix.len()>size-pos || cap<3 || cap>size-pos-suffix.len() || reserve>cap-2 || info.len()!=expected_info { return 0 }
+    if bare && meta.len()!=VOCAB { return 0 }
+    for i in 0..suffix.len() { if suffix[i].to_u64()>=VOCAB { return 0 } }
+    for i in 0..expected_info { info[i] = 0 }
+
+    // Batched prefill for suffix (bit-invariant across any split boundary).
+    gpu_prefill_range(pos, suffix)
+    info[4] = suffix.len()
+    assert GpuGraph.mtp_q_reset() == 1
+
+    let use_graphs = GpuGraph.graphs_enabled() == 1
+    let mtp_on = GpuGraph.mtp_enabled() > 0
+    let pos_base = pos + suffix.len()
+    let thinking = false
+    let started = false
+    let bt_run: u64 = 0
+    let tilde_run: u64 = 0
+    let prev_tok: u64 = BAD
+
+    for i in 0..cap {
+        let t: u64 = BAD
+        let f = forced(i, cap, reserve, thinking)
+        if i == 0 {
+            if f == BAD {
+                assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1
+                if bare && !thinking {
+                    let bm = fence_ban_mask(started, bt_run, tilde_run, reserve == 0)
+                    let packed = GpuGraph.argmax_masked(bm)
+                    let tok = packed & 4294967295
+                    if tok != BAD && ((packed >> 32) & 1) == 1 { info[7] += 1 }
+                    t = tok
+                } else {
+                    t = GpuGraph.argmax()
+                }
+                info[5] += 1
+            } else {
+                info[3] += 1
+                t = f
+            }
+        } else {
+            let step_pos = pos_base + i - 1
+            if GpuGraph.mtp_q_has() == 1 {
+                let packed = GpuGraph.mtp_q_pop()
+                let tok = packed & 4294967295
+                if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 { info[7] += 1 }
+                t = tok
+                info[4] += 1
+                info[5] += 1
+            } else if mtp_on && f == BAD && i + 1 < cap && step_pos + 2 <= size && forced(i + 1, cap, reserve, thinking) == BAD {
+                gpu_mtp_run_round(step_pos, i, cap, reserve, size, bare, thinking, started, bt_run, tilde_run, prev_tok, meta, use_graphs)
+                let packed = GpuGraph.mtp_q_pop()
+                let tok = packed & 4294967295
+                if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 { info[7] += 1 }
+                t = tok
+                info[4] += 1
+                info[5] += 1
+            } else if f == BAD {
+                let masked: u64 = if bare && !thinking { 1 } else { 0 }
+                let bm: u64 = if masked == 1 { fence_ban_mask(started, bt_run, tilde_run, false) } else { 0 }
+                let packed = gpu_step_select_one(step_pos, prev_tok, bm, masked, use_graphs, false)
+                let tok = packed & 4294967295
+                if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 { info[7] += 1 }
+                t = tok
+                info[4] += 1
+                info[5] += 1
+            } else {
+                gpu_step_run(step_pos, prev_tok)
+                info[4] += 1
+                info[3] += 1
+                t = f
+            }
+        }
+        if t==BAD {
+            info[6] = 3
+            assert GpuGraph.mtp_q_reset() == 1
+            if GpuGraph.sync() != 1 { return 0 }
+            return 1
+        }
+        tokens[i] = t.to_u32()
+        info[0] = i+1
+        if t==EOS {
+            info[2] = 1
+            info[6] = if thinking { 3 } else { 1 }
+            assert GpuGraph.mtp_q_reset() == 1
+            if mtp_on { assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1 }
+            if GpuGraph.sync() != 1 { return 0 }
+            return 1
+        }
+        if i==0 && t==OPEN { thinking = true }
+        else if thinking && t==CLOSE { thinking = false }
+        else if t<1000 {
+            info[6] = 3
+            assert GpuGraph.mtp_q_reset() == 1
+            if mtp_on { assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1 }
+            if GpuGraph.sync() != 1 { return 0 }
+            return 1
+        } else if bare && !thinking {
+            let mb = meta[t].to_u64()
+            started = fence_next_started(started, mb)
+            bt_run = fence_next_bt(bt_run, mb)
+            tilde_run = fence_next_tilde(tilde_run, mb)
+        }
+        if thinking || t==CLOSE { info[1] = i+1 }
+        prev_tok = t
+    }
+    info[6] = 2
+    assert GpuGraph.mtp_q_reset() == 1
+    if mtp_on { assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1 }
+    if GpuGraph.sync() != 1 { return 0 }
+    1
+}
+
+@export("ink_gpu_decode")
+pub fn gpu_decode(pos: u64, suffix: [u32], size: u64, reserve: u64, mut tokens: [u32], mut info: [u64]) -> u64 needs { GpuGraph } {
+    let empty: [u32;1] = [0;1]
+    gpu_decode_impl(pos, suffix, size, reserve, false, empty[0..0], mut tokens, mut info)
+}
+
+@export("ink_gpu_decode_bare")
+pub fn gpu_decode_bare(pos: u64, suffix: [u32], size: u64, reserve: u64, bare: u64, meta: [u32], mut tokens: [u32], mut info: [u64]) -> u64 needs { GpuGraph } {
+    if bare == 0 {
+        if info.len() != 8 { return 0 }
+        let ok = gpu_decode_impl(pos, suffix, size, reserve, false, meta[0..0], mut tokens, mut info[0..7])
+        info[7] = 0
+        return ok
+    }
+    gpu_decode_impl(pos, suffix, size, reserve, true, meta, mut tokens, mut info)
+}
+
+// Streaming GPU decode API driven step-by-step by Blood (exact parity with gpu_decode_bare).
+// ctx layout (17 x u64):
+//   0: pos_base (pos + suffix.len())
+//   1: step_idx (i in 0..cap)
+//   2: cap
+//   3: reserve
+//   4: size
+//   5: flags    (bit0=bare, bit1=thinking, bit2=started, bit3=done)
+//   6: bt_run
+//   7: tilde_run
+//   8: prev_tok
+//   9..16: info[0..7] = [positions, answer_start, eos_seen, forced, forward_calls, projections, stop_code, interventions]
+//
+// out layout (4 x u64): [token, is_thinking_token, stop_code (0=continue, 1=eos, 2=length, 3=invalid), intervened]
+@export("ink_gpu_stream_start")
+pub fn gpu_stream_start(pos: u64, suffix: [u32], size: u64, cap: u64, reserve: u64, bare: u64, mut ctx: [u64]) -> u64 needs { GpuGraph } {
+    if size>LIMIT || pos>=size || suffix.len()==0 || suffix.len()>size-pos || cap<3 || cap>size-pos-suffix.len() || reserve>cap-2 || ctx.len()!=17 { return 0 }
+    for i in 0..suffix.len() { if suffix[i].to_u64()>=VOCAB { return 0 } }
+    for i in 0..17 { ctx[i] = 0 }
+    gpu_prefill_range(pos, suffix)
+    assert GpuGraph.mtp_q_reset() == 1
+    if GpuGraph.sync() != 1 { return 0 }
+    ctx[0] = pos + suffix.len()
+    ctx[1] = 0
+    ctx[2] = cap
+    ctx[3] = reserve
+    ctx[4] = size
+    ctx[5] = if bare != 0 { 1 } else { 0 }
+    ctx[6] = 0
+    ctx[7] = 0
+    ctx[8] = BAD
+    ctx[13] = suffix.len() // info[4] = forward_calls
+    1
+}
+
+@export("ink_gpu_stream_next")
+pub fn gpu_stream_next(meta: [u32], mut ctx: [u64], mut out: [u64]) -> u64 needs { GpuGraph } {
+    if ctx.len()!=17 || out.len()!=4 { return 0 }
+    let flags = ctx[5]
+    if (flags & 8) != 0 { return 0 }
+    let bare = (flags & 1) != 0
+    if bare && meta.len()!=VOCAB { return 0 }
+    let pos_base = ctx[0]
+    let i = ctx[1]
+    let cap = ctx[2]
+    let reserve = ctx[3]
+    let size = ctx[4]
+    if size>LIMIT || i>=cap || pos_base+i>size { return 0 }
+
+    let thinking = (flags & 2) != 0
+    let started = (flags & 4) != 0
+    let bt_run = ctx[6]
+    let tilde_run = ctx[7]
+    let prev_tok = ctx[8]
+    let use_graphs = GpuGraph.graphs_enabled() == 1
+
+    let t: u64 = BAD
+    let intervened: u64 = 0
+    let f = forced(i, cap, reserve, thinking)
+
+    if i == 0 {
+        if f == BAD {
+            assert GpuGraph.mv(TAIL+3, BUF_HIDDEN, BUF_LOGITS, 0) == 1
+            if bare && !thinking {
+                let bm = fence_ban_mask(started, bt_run, tilde_run, reserve == 0)
+                let packed = GpuGraph.argmax_masked(bm)
+                let tok = packed & 4294967295
+                if tok != BAD && ((packed >> 32) & 1) == 1 {
+                    intervened = 1
+                    ctx[16] += 1
+                }
+                t = tok
+            } else {
+                t = GpuGraph.argmax()
+            }
+            ctx[14] += 1 // projections
+        } else {
+            ctx[12] += 1 // forced
+            t = f
+        }
+    } else {
+        let step_pos = pos_base + i - 1
+        let mtp_on = GpuGraph.mtp_enabled() > 0
+        if GpuGraph.mtp_q_has() == 1 {
+            let packed = GpuGraph.mtp_q_pop()
+            let tok = packed & 4294967295
+            if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 {
+                intervened = 1
+                ctx[16] += 1
+            }
+            t = tok
+            ctx[13] += 1 // forward_calls
+            ctx[14] += 1 // projections
+        } else if mtp_on && f == BAD && i + 1 < cap && step_pos + 2 <= size && forced(i + 1, cap, reserve, thinking) == BAD {
+            gpu_mtp_run_round(step_pos, i, cap, reserve, size, bare, thinking, started, bt_run, tilde_run, prev_tok, meta, use_graphs)
+            let packed = GpuGraph.mtp_q_pop()
+            let tok = packed & 4294967295
+            if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 {
+                intervened = 1
+                ctx[16] += 1
+            }
+            t = tok
+            ctx[13] += 1 // forward_calls
+            ctx[14] += 1 // projections
+        } else if f == BAD {
+            let masked: u64 = if bare && !thinking { 1 } else { 0 }
+            let bm: u64 = if masked == 1 { fence_ban_mask(started, bt_run, tilde_run, false) } else { 0 }
+            let packed = gpu_step_select_one(step_pos, prev_tok, bm, masked, use_graphs, false)
+            let tok = packed & 4294967295
+            if bare && !thinking && tok != BAD && ((packed >> 32) & 1) == 1 {
+                intervened = 1
+                ctx[16] += 1
+            }
+            t = tok
+            ctx[13] += 1 // forward_calls
+            ctx[14] += 1 // projections
+        } else {
+            gpu_step_run(step_pos, prev_tok)
+            ctx[13] += 1 // forward_calls
+            ctx[12] += 1 // forced
+            t = f
+        }
+    }
+
+    if t == BAD {
+        ctx[15] = 3
+        ctx[5] = flags | 8
+        if GpuGraph.sync() != 1 { return 0 }
+        out[0] = BAD
+        out[1] = 0
+        out[2] = 3
+        out[3] = 0
+        return 1
+    }
+
+    ctx[9] = i + 1 // positions
+    let is_think_tok: u64 = 0
+    if t == EOS {
+        ctx[11] = 1 // eos_seen
+        let sc: u64 = if thinking { 3 } else { 1 }
+        ctx[15] = sc
+        ctx[5] = flags | 8
+        if GpuGraph.sync() != 1 { return 0 }
+        out[0] = EOS
+        out[1] = 0
+        out[2] = sc
+        out[3] = intervened
+        return 1
+    }
+
+    if i == 0 && t == OPEN {
+        thinking = true
+        is_think_tok = 1
+    } else if thinking && t == CLOSE {
+        thinking = false
+        is_think_tok = 1
+    } else if t < 1000 {
+        ctx[15] = 3
+        ctx[5] = flags | 8
+        if GpuGraph.sync() != 1 { return 0 }
+        out[0] = t
+        out[1] = 0
+        out[2] = 3
+        out[3] = intervened
+        return 1
+    } else {
+        is_think_tok = if thinking { 1 } else { 0 }
+        if bare && !thinking {
+            let mb = meta[t].to_u64()
+            started = fence_next_started(started, mb)
+            bt_run = fence_next_bt(bt_run, mb)
+            tilde_run = fence_next_tilde(tilde_run, mb)
+        }
+    }
+
+    if thinking || t == CLOSE { ctx[10] = i + 1 } // answer_start
+    ctx[1] = i + 1
+    ctx[6] = bt_run
+    ctx[7] = tilde_run
+    ctx[8] = t
+    let next_flags: u64 = (if bare { 1 } else { 0 }) | (if thinking { 2 } else { 0 }) | (if started { 4 } else { 0 })
+    if i + 1 >= cap {
+        ctx[15] = 2
+        ctx[5] = next_flags | 8
+        if GpuGraph.sync() != 1 { return 0 }
+        out[0] = t
+        out[1] = is_think_tok
+        out[2] = 2
+        out[3] = intervened
+        return 1
+    }
+    ctx[5] = next_flags
+    out[0] = t
+    out[1] = is_think_tok
+    out[2] = 0
+    out[3] = intervened
+    1
+}

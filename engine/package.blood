@@ -1,0 +1,4 @@
+Package {
+    name: "bloodv4"
+    ffi: Ffi { symbols: ["bv_*"] }
+}

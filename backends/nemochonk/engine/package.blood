@@ -1,0 +1,4 @@
+Package {
+    name: "ink"
+    ffi: Ffi { symbols: ["ink_*"] }
+}

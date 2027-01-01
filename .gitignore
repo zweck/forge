@@ -1,0 +1,32 @@
+# Local compilers, build products and test runs
+.toolchain/
+.venv/
+__pycache__/
+*.py[cod]
+build/
+.cache/
+*.o
+*.a
+*.so*
+*.log
+logs/
+logs.txt
+results/
+*.jsonl
+
+# Keep users' models and credentials out of source control
+.env
+.env.*
+*.pem
+*.key
+models/
+checkpoints/
+fixtures/
+*.safetensors
+*.safetensors.index.json
+*.gguf
+*.bin
+*.pt
+*.pth
+tekken.json
+params.json

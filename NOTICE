@@ -1,0 +1,7 @@
+zweck/forge
+Copyright 2027 zweck and Forge contributors
+
+Forge uses the Blood compiler and can link against llama.cpp, JsonCpp,
+ICU, OpenMP and CUDA. These dependencies are distributed separately
+under their respective licenses. Model weights, tokenizer data and
+checkpoint configurations are also separate from this distribution.

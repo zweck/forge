@@ -1,0 +1,83 @@
+namespace ink
+
+// One token of Gated Delta Product, after projection, convolution and L2
+// normalization. State is [head, key, value]. Apply decay exactly once and
+// allow each of three Householder updates to see the preceding update.
+priv const H: u64 = 24
+priv const K: u64 = 128
+priv const V: u64 = 64
+priv const MATRIX: u64 = 196608
+
+priv fn delta(mut state: [f32], q: [f32], k: [f32], v: [f32], beta: [f32], decay: [f32], mut y: [f32]) {
+    for h in 0..H {
+        let base = h*K*V
+        let d = decay[h]
+        for j in 0..(K*V) { state[base+j] *= d }
+        for r in 0..3 {
+            let m = h*3+r
+            let residual: [f32;64] = [0.0;64]
+            for j in 0..V { residual[j] = v[m*V+j] }
+            for i in 0..K {
+                let key = k[m*K+i]
+                let row = base+i*V
+                for j in 0..V { residual[j] -= key*state[row+j] }
+            }
+            for i in 0..K {
+                let gain = k[m*K+i]*beta[m]
+                let row = base+i*V
+                for j in 0..V { state[row+j] += gain*residual[j] }
+            }
+        }
+        for j in 0..V { y[h*V+j] = 0.0 }
+        for i in 0..K {
+            let query = q[h*K+i]
+            let row = base+i*V
+            for j in 0..V { y[h*V+j] += query*state[row+j] }
+        }
+    }
+}
+
+@export("ink_delta")
+pub fn gdp(mut state: [f32], q: [f32], k: [f32], v: [f32], beta: [f32], decay: [f32], mut y: [f32]) -> u64 {
+    if state.len()!=MATRIX || q.len()!=H*K || k.len()!=H*3*K || v.len()!=H*3*V || beta.len()!=H*3 || decay.len()!=H || y.len()!=H*V { return 0 }
+    delta(mut state, q, k, v, beta, decay, mut y)
+    1
+}
+
+// Dense causal MQA with O(1) online softmax (no fixed stack length cap).
+// 16 query heads share one K/V head. Row t holds [256 keys, 256 values].
+priv fn attention(mut cache: [f32], pos: u64, q: [f32], k: [f32], v: [f32], mut y: [f32]) {
+    for j in 0..256 {
+        cache[pos*512+j] = k[j]
+        cache[pos*512+256+j] = v[j]
+    }
+    for h in 0..16 {
+        let peak = std.f32.NEG_INFINITY
+        let denom: f32 = 0.0
+        for j in 0..256 { y[h*256+j] = 0.0 }
+        for t in 0..=pos {
+            let s: f64 = 0.0
+            for j in 0..256 { s += q[h*256+j].to_f64()*cache[t*512+j].to_f64() }
+            let score = (s*0.0625).to_f32()
+            if score > peak {
+                let scale = if denom == 0.0 { 0.0 } else { std.f32.exp(peak - score) }
+                denom = denom * scale + 1.0
+                peak = score
+                for j in 0..256 { y[h*256+j] = y[h*256+j] * scale + cache[t*512+256+j] }
+            } else {
+                let w = std.f32.exp(score - peak)
+                denom += w
+                for j in 0..256 { y[h*256+j] += w * cache[t*512+256+j] }
+            }
+        }
+        let inv = 1.0 / denom
+        for j in 0..256 { y[h*256+j] *= inv }
+    }
+}
+
+@export("ink_attention")
+pub fn dsa(mut cache: [f32], pos: u64, q: [f32], k: [f32], v: [f32], mut y: [f32]) -> u64 {
+    if pos>=LIMIT || cache.len()<(pos+1)*512 || q.len()!=4096 || k.len()!=256 || v.len()!=256 || y.len()!=4096 { return 0 }
+    attention(mut cache, pos, q, k, v, mut y)
+    1
+}

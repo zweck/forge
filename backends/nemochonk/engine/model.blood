@@ -1,0 +1,136 @@
+namespace ink
+
+// Native NemoChonk Nano 95B text path. Each layer owns 2,048 tensor slots.
+// See tools/checkpoint.py for their mapping to the native safetensors names.
+pub extern service Weights {
+    fn vector(id: u64, row: u64, mut out: [f32]) -> u64 = "ink_read"
+    fn product(id: u64, x: [f32], mut y: [f32]) -> u64 = "ink_mv"
+}
+priv const TAIL: u64 = 147456
+priv const DIM: u64 = 3072
+priv const HISTORY: u64 = 50688
+priv const STRIDE: u64 = 247296
+priv const KV: u64 = 7913472
+priv const BLOCKS: [u64;40] = [0,2,4,5,7,9,11,12,14,16,18,20,21,23,25,27,29,30,32,34,36,38,39,41,43,45,47,48,50,52,54,56,57,59,61,63,64,66,68,70]
+
+priv fn read(id: u64, mut out: [f32]) needs { Weights } {
+    let ok = Weights.vector(id,0,mut out)
+    assert ok == 1
+}
+priv fn mv(id: u64, x: [f32], mut out: [f32]) needs { Weights } {
+    let ok = Weights.product(id,x,mut out)
+    assert ok == 1
+}
+priv fn bf(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    std.f32.from_bits((bits + 32767 + ((bits >> 16) & 1)) & 0xffff0000)
+}
+priv fn round_all(mut x: [f32]) {
+    for v in mut x { v = bf(v) }
+}
+priv fn sigmoid(x: f32) -> f32 { 1.0/(1.0+std.f32.exp(-x)) }
+priv fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { std.f32.log1p(std.f32.exp(x)) }
+}
+priv fn norm(mut x: [f32], w: [f32]) {
+    let ss: f32 = 0.0
+    for i in 0..x.len() { ss += x[i]*x[i] }
+    let inv = 1.0/std.f32.sqrt(ss/x.len().to_f32()+0.00001)
+    for i in 0..x.len() { x[i] = bf(x[i]*inv*w[i]) }
+}
+
+priv fn combine(x: [f32], id: u64, mut y: [f32]) needs { Weights } {
+    let coeff: [f32;3] = [0.0;3]
+    let w: [f32;3072] = [0.0;3072]
+    read(id,mut coeff)
+    read(id+1,mut w)
+    for r in 0..3 { coeff[r] = bf(sigmoid(coeff[r])) }
+    for i in 0..DIM { y[i] = bf(x[i]*coeff[0]+x[DIM+i]*coeff[1]+x[2*DIM+i]*coeff[2]) }
+    norm(mut y,w)
+}
+priv fn write_back(mut x: [f32], id: u64, update: [f32]) needs { Weights } {
+    let rate: [f32;3] = [0.0;3]
+    let keep: [f32;3] = [0.0;3]
+    read(id,mut rate)
+    read(id+1,mut keep)
+    for r in 0..3 {
+        let a = bf(2.0*sigmoid(rate[r]))
+        let b = bf(1.0-0.1*sigmoid(-keep[r]))
+        for i in 0..DIM { x[r*DIM+i] = bf(b*x[r*DIM+i]+a*update[i]) }
+    }
+}
+
+// The three previous pre-activation projections, oldest first.
+priv fn conv(mut history: [f32], mut x: [f32], id: u64) needs { Weights } {
+    let w: [f32;36864] = [0.0;36864]
+    let n = x.len()
+    read(id,mut w[0..(4*n)])
+    for i in 0..n {
+        let now = bf(x[i])
+        let z = history[i]*w[4*i]+history[n+i]*w[4*i+1]+history[2*n+i]*w[4*i+2]+now*w[4*i+3]
+        history[i] = history[n+i]
+        history[n+i] = history[2*n+i]
+        history[2*n+i] = now
+        x[i] = bf(z*sigmoid(z))
+    }
+}
+priv fn normalize_keys(mut x: [f32], scale: f32) {
+    for i in 0..(x.len()/K) {
+        let ss: f32 = 0.000001
+        for j in 0..K { ss += x[i*K+j]*x[i*K+j] }
+        let m = scale/std.f32.sqrt(ss)
+        for j in 0..K { x[i*K+j] *= m }
+    }
+}
+priv fn recurrent(mut st: [f32], id: u64, x: [f32], mut out: [f32]) needs { Weights } {
+    let q: [f32;3072] = [0.0;3072]
+    let k: [f32;9216] = [0.0;9216]
+    let v: [f32;4608] = [0.0;4608]
+    let b: [f32;72] = [0.0;72]
+    let d: [f32;24] = [0.0;24]
+    let a: [f32;24] = [0.0;24]
+    let bias: [f32;24] = [0.0;24]
+    let gate: [f32;1536] = [0.0;1536]
+    let y: [f32;1536] = [0.0;1536]
+    let w: [f32;1536] = [0.0;1536]
+    mv(id+4,x,mut q)
+    mv(id+5,x,mut k)
+    mv(id+6,x,mut v)
+    conv(mut st[0..9216],mut q,id+8)
+    conv(mut st[9216..36864],mut k,id+9)
+    conv(mut st[36864..HISTORY],mut v,id+10)
+    normalize_keys(mut q,1.0/std.f32.sqrt(128.0))
+    normalize_keys(mut k,1.0)
+    mv(id+11,x,mut b)
+    mv(id+12,x,mut d)
+    read(id+13,mut a)
+    read(id+14,mut bias)
+    for i in 0..H { d[i] = std.f32.exp(-std.f32.exp(a[i])*softplus(bf(d[i])+bias[i])) }
+    for i in 0..(H*3) { b[i] = sigmoid(bf(b[i])) }
+    delta(mut st[HISTORY..STRIDE],q,k,v,b,d,mut y)
+    mv(id+15,x,mut gate)
+    read(id+16,mut w)
+    for i in 0..(H*V) {
+        let z = bf(gate[i])
+        y[i] = bf(y[i])*(z*sigmoid(z))
+    }
+    for h in 0..H { norm(mut y[(h*V)..((h+1)*V)],w[(h*V)..((h+1)*V)]) }
+    mv(id+7,y,mut out)
+    round_all(mut out)
+}
+
+priv fn attend(mut st: [f32], pos: u64, id: u64, x: [f32], mut out: [f32]) needs { Weights } {
+    let q: [f32;4096] = [0.0;4096]
+    let k: [f32;256] = [0.0;256]
+    let v: [f32;256] = [0.0;256]
+    let y: [f32;4096] = [0.0;4096]
+    mv(id+4,x,mut q)
+    mv(id+5,x,mut k)
+    mv(id+6,x,mut v)
+    round_all(mut q)
+    round_all(mut k)
+    round_all(mut v)
+    attention(mut st,pos,q,k,v,mut y)
+    mv(id+7,y,mut out)
+    round_all(mut out)
+}

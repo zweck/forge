@@ -1,0 +1,18 @@
+namespace bloodv4
+
+test "greedy keeps the first winner and rejects bad logits" {
+    assert choose([-4.0, 3.0, 3.0])==1
+    assert choose([0.0, std.f32.NAN])==2
+    assert choose([std.f32.INFINITY])==1
+}
+test "multiple stop tokens" {
+    assert matches(14,[7,14])
+    assert !matches(1,[7,14])
+}
+test "only KV rows strictly before the last prompt position can be shared" {
+    assert shared([1,2,3],[1,2,3])==2
+    assert shared([1,2,3],[1,4,3])==1
+    assert shared([1,2],[1,2,3])==2
+    assert shared([1,2,3],[1])==0
+    assert shared([1,2,3],[4,2,3])==0
+}

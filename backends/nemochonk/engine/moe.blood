@@ -1,0 +1,92 @@
+namespace ink
+
+// Bias affects expert selection only. Mixing uses the unbiased scores.
+// Stable ties choose the smaller expert index.
+priv fn route(logits: [f32], bias: [f32], mut ids: [u32], mut mass: [f32]) {
+    let rank: [f32;10] = [std.f32.NEG_INFINITY;10]
+    for i in 0..512 {
+        let prob = sigmoid(logits[i])
+        let s = prob + bias[i]
+        if s <= rank[9] { continue }
+        let at: u64 = 9
+        while at>0 && s>rank[at-1] {
+            rank[at] = rank[at-1]
+            ids[at] = ids[at-1]
+            mass[at] = mass[at-1]
+            at -= 1
+        }
+        rank[at] = s
+        mass[at] = prob
+        ids[at] = i.to_u32()
+    }
+    let total: f32 = 0.0
+    for i in 0..10 { total += mass[i] }
+    assert total > 0.0
+    for i in 0..10 { mass[i] *= 3.16/total }
+}
+
+@export("ink_route")
+pub fn experts(logits: [f32], bias: [f32], mut ids: [u32], mut mass: [f32]) -> u64 {
+    if logits.len()!=512 || bias.len()!=512 || ids.len()!=10 || mass.len()!=10 { return 0 }
+    route(logits, bias, mut ids, mut mass)
+    1
+}
+
+priv fn feed(id: u64, x: [f32], mut out: [f32], width: u64) needs { Weights } {
+    let hidden: [f32;12288] = [0.0;12288]
+    mv(id,x,mut hidden[0..width])
+    for i in 0..width {
+        let h = bf(hidden[i])
+        let act = if h>0.0 { bf(16.0*std.f32.tanh(h/16.0)) } else { 0.0 }
+        hidden[i] = bf(act*act)
+    }
+    mv(id+1,hidden[0..width],mut out)
+    round_all(mut out)
+}
+
+priv fn mixture(id: u64, x: [f32], mut out: [f32]) needs { Weights } {
+    let z: [f32;512] = [0.0;512]
+    let bias: [f32;512] = [0.0;512]
+    let ids: [u32;10] = [0;10]
+    let mass: [f32;10] = [0.0;10]
+    mv(id+25,x,mut z)
+    read(id+26,mut bias)
+    route(z,bias,mut ids,mut mass)
+    let low: [f32;768] = [0.0;768]
+    let tmp: [f32;768] = [0.0;768]
+    let accum: [f32;768] = [0.0;768]
+    let w: [f32;768] = [0.0;768]
+    mv(id+27,x,mut low)
+    for i in 0..10 {
+        feed(id+32+2*ids[i].to_u64(),low,mut tmp,4096)
+        for j in 0..768 { accum[j] += mass[i]*tmp[j] }
+    }
+    read(id+28,mut w)
+    norm(mut accum,w)
+    mv(id+29,accum,mut out)
+    round_all(mut out)
+}
+
+priv fn block(mut x: [f32], layer: u64, pos: u64, mut st: [f32], is_kv: bool) needs { Weights } {
+    let id = 2048*layer
+    let y: [f32;3072] = [0.0;3072]
+    let update: [f32;3072] = [0.0;3072]
+    let shortcut: [f32;3072] = [0.0;3072]
+    combine(x,id,mut y)
+    if is_kv { attend(mut st,pos,id,y,mut update) }
+    else { recurrent(mut st,id,y,mut update) }
+    let dense = layer==0 || layer==2 || layer==68 || layer==70
+    let standalone = layer==4 || layer==11 || layer==20 || layer==29 || layer==38 || layer==47 || layer==56 || layer==63
+    if !dense && !standalone { combine(x,id+23,mut shortcut) }
+    write_back(mut x,id+2,update)
+    if standalone { return }
+    combine(x,id+17,mut y)
+    if dense { feed(id+21,y,mut update,12288) }
+    else {
+        let routed: [f32;3072] = [0.0;3072]
+        feed(id+21,y,mut update,4096)
+        mixture(id,shortcut,mut routed)
+        for i in 0..DIM { update[i] = bf(update[i]+routed[i]) }
+    }
+    write_back(mut x,id+19,update)
+}

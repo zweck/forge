@@ -1,0 +1,134 @@
+namespace bloodv4
+
+// One session owns its model, KV rows and scratch arena. Buffer and weight
+// numbers are shared with native/ops.hpp. Positions are absolute, zero based.
+pub extern service Operators {
+    fn embed(s: u64, pos: u64, ids: [u32]) -> u64 = "bv_embed"
+    fn rms(s: u64, layer: u64, weight: u64, src: u64, dst: u64) -> u64 = "bv_rms"
+    fn linear(s: u64, layer: u64, weight: u64, src: u64, dst: u64) -> u64 = "bv_linear"
+    fn rope(s: u64, buf: u64) -> u64 = "bv_rope"
+    fn attend(s: u64, layer: u64) -> u64 = "bv_attend"
+    fn add(s: u64, dst: u64, src: u64) -> u64 = "bv_add"
+    fn swiglu(s: u64, gate: u64, up: u64) -> u64 = "bv_swiglu"
+    fn sparse(s: u64, layer: u64) -> u64 = "bv_sparse"
+    fn moe(s: u64, layer: u64) -> u64 = "bv_moe"
+    fn head(s: u64, mut scores: [f32]) -> u64 = "bv_head"
+    fn emit(s: u64, id: u64, stop: u64) -> u64 = "bv_emit"
+}
+
+priv const X: u64 = 0
+priv const NORM: u64 = 1
+priv const Q: u64 = 2
+priv const K: u64 = 3
+priv const V: u64 = 4
+priv const ATTN: u64 = 5
+priv const DELTA: u64 = 6
+priv const GATE: u64 = 7
+priv const UP: u64 = 8
+
+// Logical weights in native/model.hpp binding order.
+priv const INPUT_NORM: u64 = 0
+priv const Q_PROJ: u64 = 1
+priv const K_PROJ: u64 = 2
+priv const V_PROJ: u64 = 3
+priv const Q_NORM: u64 = 4
+priv const K_NORM: u64 = 5
+priv const O_PROJ: u64 = 6
+priv const POST_NORM: u64 = 7
+priv const GATE_PROJ: u64 = 8
+priv const UP_PROJ: u64 = 9
+priv const DOWN_PROJ: u64 = 10
+
+priv fn block(s: u64, l: u64) -> bool needs { Operators } {
+    // Pre-normalised grouped-query attention with per-head Q/K RMSNorm.
+    if Operators.rms(s,l,INPUT_NORM,X,NORM)==0 { return false }
+    if Operators.linear(s,l,Q_PROJ,NORM,Q)==0 { return false }
+    if Operators.linear(s,l,K_PROJ,NORM,K)==0 { return false }
+    if Operators.linear(s,l,V_PROJ,NORM,V)==0 { return false }
+    if Operators.rms(s,l,Q_NORM,Q,Q)==0 { return false }
+    if Operators.rms(s,l,K_NORM,K,K)==0 { return false }
+    if Operators.rope(s,Q)==0 || Operators.rope(s,K)==0 { return false }
+    if Operators.attend(s,l)==0 { return false }
+    if Operators.linear(s,l,O_PROJ,ATTN,DELTA)==0 { return false }
+    if Operators.add(s,X,DELTA)==0 { return false }
+
+    // Pre-normalised SwiGLU MLP.
+    if Operators.rms(s,l,POST_NORM,X,NORM)==0 { return false }
+    if Operators.sparse(s,l)==1 {
+        if Operators.moe(s,l)==0 { return false }
+        return Operators.add(s,X,DELTA)==1
+    }
+    if Operators.linear(s,l,GATE_PROJ,NORM,GATE)==0 { return false }
+    if Operators.linear(s,l,UP_PROJ,NORM,UP)==0 { return false }
+    if Operators.swiglu(s,GATE,UP)==0 { return false }
+    if Operators.linear(s,l,DOWN_PROJ,GATE,DELTA)==0 { return false }
+    Operators.add(s,X,DELTA)==1
+}
+
+priv fn forward(s: u64, layers: u64, pos: u64, ids: [u32]) -> bool needs { Operators } {
+    if Operators.embed(s,pos,ids)==0 { return false }
+    for l in 0..layers {
+        if !block(s,l) { return false }
+    }
+    true
+}
+
+priv fn choose(scores: [f32]) -> u64 {
+    let best = scores.len()
+    let high = std.f32.NEG_INFINITY
+    for i in 0..scores.len() {
+        if !std.f32.is_finite(scores[i]) { return scores.len() }
+        if scores[i]>high {
+            high = scores[i]
+            best = i
+        }
+    }
+    best
+}
+
+priv fn matches(id: u64, stops: [u32]) -> bool {
+    for x in stops { if x.to_u64()==id { return true } }
+    false
+}
+
+// Leave a row to recompute the last logits even for a complete prefix hit.
+priv fn shared(old: [u32], prompt: [u32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..old.len() {
+        if i+1>=prompt.len() || old[i]!=prompt[i] { break }
+        n += 1
+    }
+    n
+}
+
+// info = [reused KV rows, emitted tokens including EOS, stopped on EOS].
+// A failed call invalidates the session's reusable prefix. No logits are
+// projected for intermediate prefill chunks or unused final positions.
+@export("bv_run")
+pub fn run(s: u64, layers: u64, context: u64, chunk: u64, old: [u32], prompt: [u32], stops: [u32], mut out: [u32], mut info: [u64], mut scores: [f32]) -> u64 needs { Operators } {
+    if s==0 || layers==0 || chunk==0 || scores.len()==0 || info.len()!=3 { return 0 }
+    if prompt.len()==0 || prompt.len()>context || out.len()==0 || out.len()-1>context-prompt.len() { return 0 }
+    for t in prompt { if t.to_u64()>=scores.len() { return 0 } }
+    let pos = shared(old,prompt)
+    info[0] = pos
+    info[1] = 0
+    info[2] = 0
+    while pos<prompt.len() {
+        let end = if chunk<prompt.len()-pos { pos+chunk } else { prompt.len() }
+        if !forward(s,layers,pos,prompt[pos..end]) { return 0 }
+        pos = end
+    }
+    for i in 0..out.len() {
+        if Operators.head(s,mut scores)==0 { return 0 }
+        let id = choose(scores)
+        if id>=scores.len() { return 0 }
+        out[i] = id.to_u32()
+        info[1] = i+1
+        if matches(id,stops) { info[2] = 1 }
+        if Operators.emit(s,id,info[2])==0 { return 0 }
+        if info[2]==1 || i+1==out.len() { break }
+        if !forward(s,layers,pos,out[i..(i+1)]) { return 0 }
+        pos += 1
+    }
+    1
+}

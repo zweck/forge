@@ -1,0 +1,166 @@
+namespace ink
+
+// Tekken v15. The cap counts every continuation position, including markers
+// and EOS. A nonzero reserve leaves room for the answer including EOS.
+priv const OPEN: u64 = 34
+priv const CLOSE: u64 = 35
+priv const EOS: u64 = 2
+priv const VOCAB: u64 = 262144
+priv const LIMIT: u64 = 65536
+priv const BAD: u64 = 4294967295
+
+// Bare-code fence, wrapper-start, and control-token metadata bits (u32 per vocab ID).
+priv const FENCE_HAS_TRIPLE: u64 = 1
+priv const FENCE_LEAD_CHAR: u64 = 2
+priv const FENCE_STARTS_BT1: u64 = 4
+priv const FENCE_STARTS_BT2: u64 = 8
+priv const FENCE_STARTS_TL1: u64 = 16
+priv const FENCE_STARTS_TL2: u64 = 32
+priv const FENCE_ONLY_WS: u64 = 64
+priv const FENCE_BAD_CTRL: u64 = 128
+priv const FENCE_CTRL_OPEN: u64 = 16384
+priv const FENCE_LEAD_WRAPPER: u64 = 32768
+
+priv fn fence_ban_mask(started: bool, bt_run: u64, tilde_run: u64, allow_open: bool) -> u64 {
+    let m = FENCE_HAS_TRIPLE | FENCE_BAD_CTRL
+    if !allow_open { m = m | FENCE_CTRL_OPEN }
+    if !started { m = m | FENCE_LEAD_CHAR | FENCE_LEAD_WRAPPER }
+    if bt_run == 1 { m = m | FENCE_STARTS_BT2 }
+    if bt_run >= 2 { m = m | FENCE_STARTS_BT1 | FENCE_STARTS_BT2 }
+    if tilde_run == 1 { m = m | FENCE_STARTS_TL2 }
+    if tilde_run >= 2 { m = m | FENCE_STARTS_TL1 | FENCE_STARTS_TL2 }
+    m
+}
+
+priv fn fence_next_started(started: bool, meta_bits: u64) -> bool {
+    if started { return true }
+    (meta_bits & FENCE_ONLY_WS) == 0
+}
+
+priv fn fence_next_bt(bt_run: u64, meta_bits: u64) -> u64 {
+    let tail = (meta_bits >> 8) & 3
+    let all_bt = (meta_bits >> 12) & 1
+    if all_bt == 1 {
+        let next = bt_run + tail
+        if next > 2 { 2 } else { next }
+    } else {
+        if tail > 2 { 2 } else { tail }
+    }
+}
+
+priv fn fence_next_tilde(tilde_run: u64, meta_bits: u64) -> u64 {
+    let tail = (meta_bits >> 10) & 3
+    let all_tl = (meta_bits >> 13) & 1
+    if all_tl == 1 {
+        let next = tilde_run + tail
+        if next > 2 { 2 } else { next }
+    } else {
+        if tail > 2 { 2 } else { tail }
+    }
+}
+
+// Single-pass fail-closed masked argmax. Returns winning token in low 32 bits
+// and bit 32 = 1 when ban_mask redirected selection away from the raw argmax.
+priv fn greedy_masked(logits: [f32], meta: [u32], ban_mask: u64) -> u64 {
+    if ban_mask == 0 { return greedy(logits) }
+    if logits.len() == 0 || meta.len() != logits.len() { return BAD }
+    let best: u64 = BAD
+    let score = std.f32.NEG_INFINITY
+    let raw_best: u64 = 0
+    let raw_score = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        let x = logits[i]
+        if !std.f32.is_finite(x) { return BAD }
+        if x > raw_score {
+            raw_score = x
+            raw_best = i
+        }
+        if (meta[i].to_u64() & ban_mask) != 0 { continue }
+        if best == BAD || x > score {
+            score = x
+            best = i
+        }
+    }
+    if best == BAD { return BAD }
+    let intervened: u64 = if best != raw_best { 1 } else { 0 }
+    best | (intervened << 32)
+}
+
+priv fn scalar(logits: [f32]) -> u64 {
+    if logits.len() == 0 { return BAD }
+    let best: u64 = 0
+    let score = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        let x = logits[i]
+        if !std.f32.is_finite(x) { return BAD }
+        if x > score {
+            score = x
+            best = i
+        }
+    }
+    best
+}
+
+// Eight independent winners avoid a loop-carried scalar dependency.
+// Save their full indices so equal scores in different lanes stay stable.
+priv fn greedy(logits: [f32]) -> u64 {
+    if logits.len()!=VOCAB { return scalar(logits) }
+    let scores = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let winners = std.simd.u32x8.splat(0)
+    let indices = std.simd.u32x8.from_array([0,1,2,3,4,5,6,7])
+    let stride = std.simd.u32x8.splat(8)
+    let inf = std.simd.f32x8.splat(std.f32.INFINITY)
+    for i in 0..(VOCAB/8) {
+        let x = std.simd.f32x8.load_slice(logits,8*i)
+        if !std.simd.boolx8.all(std.simd.f32x8.abs(x) < inf) { return BAD }
+        let better = x > scores
+        winners = std.simd.u32x8.select(better,indices,winners)
+        scores = std.simd.f32x8.select(better,x,scores)
+        indices = std.simd.u32x8.wrapping_add(indices,stride)
+    }
+    let ids = std.simd.u32x8.to_array(winners)
+    let maxima = std.simd.f32x8.to_array(scores)
+    let at: u64 = 0
+    for i in 1..8 {
+        if maxima[i]>maxima[at] || (maxima[i]==maxima[at] && ids[i]<ids[at]) { at=i }
+    }
+    ids[at].to_u64()
+}
+
+@export("ink_scalar")
+pub fn baseline(logits: [f32]) -> u64 { scalar(logits) }
+
+@export("ink_argmax")
+pub fn argmax(logits: [f32]) -> u64 { greedy(logits) }
+
+@export("ink_argmax_masked")
+pub fn argmax_masked(logits: [f32], meta: [u32], ban_mask: u64) -> u64 {
+    greedy_masked(logits, meta, ban_mask)
+}
+
+@export("ink_fence_mask")
+pub fn fence_mask_api(started: u64, bt_run: u64, tilde_run: u64, allow_open: u64) -> u64 {
+    fence_ban_mask(started != 0, bt_run, tilde_run, allow_open != 0)
+}
+
+// First position is a forced opening only in budgeted mode. Greedy decoding
+// may end thinking earlier. No forced rewriting once code generation begins.
+priv fn forced(used: u64, cap: u64, reserve: u64, thinking: bool) -> u64 {
+    if reserve == 0 { return BAD }
+    if used == 0 { return OPEN }
+    if thinking && used + 1 >= cap - reserve { return CLOSE }
+    BAD
+}
+
+// A recurrent checkpoint can only restore the entire saved token sequence.
+// A mismatch even in the last saved position invalidates the whole state.
+priv fn reuse(saved: [u32], request: [u32]) -> u64 {
+    if saved.len() >= request.len() { return 0 }
+    for i in 0..saved.len() {
+        if saved[i] != request[i] { return 0 }
+    }
+    saved.len()
+}
+
+@export("ink_reuse")
+pub fn prefix(saved: [u32], request: [u32]) -> u64 { reuse(saved, request) }

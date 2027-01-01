@@ -4,7 +4,7 @@
 
 Forge runs language models on Linux from the command line or a local HTTP server. Its native NemoChonk backend can run a **95B mixture-of-experts model on a 24 GiB GPU** by moving selected experts between NVMe, pinned system RAM and VRAM. The same CLI runs Qwen3 natively and loads GGUF models with an optional llama.cpp plugin.
 
-[Build options](docs/build.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md) · [ASCII artwork](brand/README.md) · [Apache 2.0](LICENSE)
+[Build options](docs/build.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md) · [ASCII artwork](brand/README.md) · [MITNC-1.1](LICENSE)
 
 ## Quick start
 
@@ -85,4 +85,6 @@ These are historical single-stream results on short coding prompts. They exclude
 
 The native execution graph lives in [engine](engine/) and the CPU and CUDA implementations in [native](native/). [backends](backends/) contains the optional model runtimes. The original `./zweck-forge` launcher still works. Run `./forge --logo` for the red ASCII wordmark, even before building.
 
-Forge is distributed under [Apache 2.0](LICENSE). Model weights, tokenizers and third-party libraries are obtained separately and have their own terms.
+## License
+
+Forge is source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE). Section 2 defines which parties the license excludes. Model weights, tokenizers and [third-party libraries](NOTICE) have their own terms.

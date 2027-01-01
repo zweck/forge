@@ -1,5 +1,8 @@
 zweck/forge
 Copyright 2027 zweck and Forge contributors
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
+
+See LICENSE for the MIT + No Capture License (MITNC-1.1).
 
 Forge uses the Blood compiler and can link against llama.cpp, JsonCpp,
 ICU, OpenMP and CUDA. These dependencies are distributed separately
